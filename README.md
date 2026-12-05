@@ -10,6 +10,9 @@ One image, two services:
   - if the server dies by itself the service exits non-zero and Docker restarts it
 - `bridge`: one more sync client per user, keeping a rebuildable copy of each collection (port 8000)
   - `GET /users/{name}/decks` with the user's sync key in `X-Sync-Key`: `[{id, name, level, new, learning, review}]`, 401 for a wrong key
+  - `GET /users/{name}/decks/{deck}/card`, `POST /users/{name}/cards/{card}/answer {rating}` (1 to 4, 409 when not the current card), `POST /users/{name}/undo`: the next card or null when done, `{id, question, answer, css, body_class, buttons, counts, audio, fields, front, back}`
+  - `POST /users/{name}/finish`: sync and close; otherwise a user's collection closes after a minute idle
+  - `GET /users/{name}/media/{file}`: a file from the user's media folder
   - `GET /health`
 
 Neither service has a login: both must be reachable only from jpkit's backend. The Anki apps reach the sync server's `/sync/` and `/msync/` paths through a reverse proxy.

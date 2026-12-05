@@ -31,8 +31,11 @@ testpaths = ["tests"]
 addopts = "--cov=jpkit_sync --cov-branch --cov-report=term-missing --cov-fail-under=100"
 
 [tool.coverage.run]
-# The launcher is tested as a process
+# The launcher is tested as a process, users' workers run in pool processes
 patch = ["subprocess"]
+concurrency = ["multiprocessing", "thread"]
+# Pool processes read this file, not the `--cov-branch` flag
+branch = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "RUF"]

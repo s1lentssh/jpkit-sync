@@ -8,8 +8,8 @@ Self-hosted Anki sync server and a bridge that reads synced decks for jpkit.dev.
 src/jpkit_sync/
   users.py      User / Users pydantic types (the validation), load and save of the cached list (`name:hash` lines, atomic write)
   launcher.py   the `sync` service: FastAPI + its own uvicorn loop owning the sync server child (SIGINT to stop; exits non-zero when the child dies by itself)
-  decks.py      per-user lock, opens the bridge copy with `server=True`, syncs (any full sync is a download: the server wins), reads the deck tree
-  bridge.py     the `bridge` service: FastAPI, settings read from env per request
+  worker.py     runs inside a user's worker process and holds their open collection: begin/end, decks, study, answer, undo (Anki errors turned into picklable ones by `run`)
+  bridge.py     the `bridge` service: one ProcessPoolExecutor(max_workers=1) per user started with their TZ, idle close after `IDLE` s, endpoints, media files
 tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync` (a client sync like the apps), `add`, fixture `server` (real sync server)
 ```
 
@@ -23,8 +23,15 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 ## Facts worth keeping
 
 - The launcher is tested as a process; coverage follows it through `[tool.coverage.run] patch = ["subprocess"]`. Its tests stub the server by putting a fake `anki` package on the child's `PYTHONPATH` (no test-only settings)
-- `server=True` makes Anki take the day from the collection's stored `localOffset`, so due counts follow the user's apps, not the container's timezone. It also hides local changes from sync, so it is right only while the bridge does not write (milestone 1)
+- Timezone: Anki reads TZ once per process and in client mode replaces the stored `localOffset` with the machine's when the scheduler runs. So each user's worker is started with a POSIX TZ built from the offset read straight from the SQLite file (`bridge.stored`); a fresh copy starts in UTC, and once its first sync shows the stored offset a new worker takes over
+- Anki errors break a process pool when pickled, so `worker.run` turns them into `Refused` (401) and `RuntimeError`
+- Answers sync one step later: each answer first syncs (sending the previous one), then records itself unsent, because Anki clears undo on every sync. So at most one answer is unsent and Undo reaches exactly that one. A full download forced meanwhile makes the answer 409. The queue is rebuilt and the studied deck set again after that sync (an app may have changed the current deck); if the handed-out card is no longer on top or was modified (an app reviewed it meanwhile), the answer is 409, not Anki's "card was modified" error
+- The bridge remembers each user's studied deck (`bridge.studied`, in the main process) and has a fresh worker study it first, so an answer given after more than `IDLE` seconds on one card (its worker closed meanwhile) still lands instead of 409
+- Losing unsent answers when an app forces a full sync is Anki's own rule for every device; the user accepted it with the window kept to one answer
+- `front`/`back`: field names from the card template's `{{...}}` references, for jpkit's own card design
 - With both sides empty Anki lists one `Default` deck with zero counts, as the apps do
+- The launcher stops the server with SIGTERM: SIGINT is as fast but the server's Python wrapper prints a KeyboardInterrupt traceback
+- Starting the server (at launch and on `PUT /users`) waits until it accepts connections on `SYNC_PORT`, so a sync right after the PUT works (it failed with connection refused before)
 - Launcher exits: uvicorn itself exits 3 on a failed start (port taken), a stop signal is re-raised after shutdown (SIGTERM gives -15), so `run()` returns only when the child died (exit 1 with its code in the message)
 - Wrong sync key: `SyncError` with `kind == AUTH` (bridge answers 401); server down: `NetworkError` (500)
 

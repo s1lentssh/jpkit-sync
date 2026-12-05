@@ -12,7 +12,9 @@ from typing import cast
 import pytest
 from anki.collection import Collection
 from anki.sync import SyncAuth
+from fastapi.testclient import TestClient
 
+from jpkit_sync import bridge
 from jpkit_sync.users import User
 
 
@@ -29,6 +31,14 @@ def hashed(password: str) -> str:
 
 def key(user: User) -> str:
     return hashlib.sha1(f"{user.name}:{user.hash}".encode()).hexdigest()
+
+
+def user(name: str) -> User:
+    return User(name=name, hash=hashed("password"))
+
+
+def headers(user: User) -> dict[str, str]:
+    return {"X-Sync-Key": key(user)}
 
 
 def port() -> int:
@@ -61,10 +71,26 @@ def sync(*, col: Collection, auth: SyncAuth) -> None:
     col.reopen(after_full_sync=True)
 
 
+def overwrite(*, col: Collection, auth: SyncAuth) -> None:
+    """A full upload, as an app forces after a schema change"""
+    col.mod_schema(check=False)
+    col.close_for_full_sync()
+    col.full_upload_or_download(auth=auth, server_usn=None, upload=True)
+    col.reopen(after_full_sync=True)
+
+
 def add(*, col: Collection, deck: str, front: str) -> None:
     note = col.new_note(col.models.by_name("Basic"))  # pyright: ignore[reportArgumentType]
     note["Front"] = front
     _ = col.add_note(note=note, deck_id=col.decks.id(deck))  # pyright: ignore[reportArgumentType]
+
+
+def upload(*, path: Path, user: User, url: str, deck: str, fronts: list[str]) -> None:
+    col = Collection(str(path))
+    for front in fronts:
+        add(col=col, deck=deck, front=front)
+    sync(col=col, auth=SyncAuth(hkey=key(user), endpoint=url))
+    col.close()
 
 
 Server = Callable[[list[User]], str]
@@ -100,3 +126,19 @@ def server(tmp_path: Path) -> Iterator[Server]:
     for process in processes:
         process.kill()
         _ = process.wait()
+
+
+@pytest.fixture
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    """The bridge on one event loop, so sessions and their expiry outlive requests"""
+    monkeypatch.setenv("DATA_PATH", str(tmp_path / "bridge"))
+    with TestClient(bridge.app) as client:
+        yield client
+    # No worker process outlives its test
+    for session in bridge.sessions.values():
+        if session.expiry is not None:
+            _ = session.expiry.cancel()
+        session.pool.shutdown()
+    bridge.sessions.clear()
+    bridge.studied.clear()
+    bridge.locks.clear()

@@ -1,0 +1,284 @@
+"""Runs inside one user's worker process, which holds that user's collection
+
+Anki reads the timezone once per process, so each user gets a process started with
+theirs. Only plain exceptions leave it: Anki's own do not survive pickling"""
+
+import os
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+from anki.collection import Collection
+from anki.decks import DeckId
+from anki.decks_pb2 import DeckTreeNode
+from anki.errors import BackendError, SyncError, SyncErrorKind
+
+# Anki ships py.typed, yet its scheduler package reads as untyped to basedpyright
+from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
+from anki.scheduler_pb2 import CardAnswer, SchedulingStates
+from anki.sound import SoundOrVideoTag
+from anki.sync import SyncAuth
+from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    # Imported before anki.collection at run time, anki.cards fails on a circular import
+    from anki.cards import Card as AnkiCard
+    from anki.cards import CardId
+
+
+class Deck(BaseModel):
+    id: int
+    name: str
+    level: int
+    new: int
+    learning: int
+    review: int
+
+
+class Counts(BaseModel):
+    new: int
+    learning: int
+    review: int
+
+
+class Button(BaseModel):
+    rating: int
+    label: str
+
+
+class Audio(BaseModel):
+    question: list[str]
+    answer: list[str]
+
+
+class Field(BaseModel):
+    name: str
+    value: str
+
+
+class Card(BaseModel):
+    id: int
+    # Sound tags are left as Anki's `[anki:play:q:0]` placeholders, indexing `audio`
+    question: str
+    answer: str
+    css: str
+    body_class: str
+    buttons: list[Button]
+    counts: Counts
+    audio: Audio
+    fields: list[Field]
+    # Field names the card's front shows, and the other ones its back shows
+    front: list[str]
+    back: list[str]
+
+
+class Refused(Exception):
+    """The sync server refused the key"""
+
+
+class Stale(Exception):
+    """The answered card is not the one handed out last"""
+
+
+RATINGS = [CardAnswer.AGAIN, CardAnswer.HARD, CardAnswer.GOOD, CardAnswer.EASY]
+
+
+@dataclass
+class Session:
+    col: Collection
+    auth: SyncAuth
+    # The card handed out last, with its deck and states, so an answer can be checked
+    # against it
+    current: tuple[DeckId, AnkiCard, SchedulingStates] | None = None
+    # Whether the latest answer is still unsent, and so can be undone
+    undoable: bool = False
+
+
+session: Session | None = None
+
+
+def start(zone: str) -> None:
+    """Pool initializer: sets the timezone before Anki first reads it"""
+    os.environ["TZ"] = zone
+    time.tzset()
+
+
+def run[T](call: Callable[..., T], **kwargs: object) -> T:
+    try:
+        return call(**kwargs)
+    except SyncError as error:
+        if error.kind == SyncErrorKind.AUTH:
+            raise Refused() from None
+        raise RuntimeError(f"SyncError: {error}") from None
+    except BackendError as error:
+        raise RuntimeError(f"{type(error).__name__}: {error}") from None
+
+
+def opened() -> Session:
+    assert session is not None, "the bridge calls begin first"
+    return session
+
+
+def scheduler() -> Scheduler:
+    sched = opened().col.sched
+    assert isinstance(sched, Scheduler), "collections use the v3 scheduler"
+    return sched
+
+
+def sync() -> bool:
+    """Syncs, returning whether the collection was replaced by a full download"""
+    state = opened()
+    out = state.col.sync_collection(auth=state.auth, sync_media=False)
+    # Anki clears its undo history on every sync
+    state.undoable = False
+    # The server wins: any full sync is a download, even an upload to a wiped server
+    if out.required in (out.NO_CHANGES, out.NORMAL_SYNC):
+        return False
+    state.col.close_for_full_sync()
+    state.col.full_upload_or_download(auth=state.auth, server_usn=None, upload=False)
+    state.col.reopen(after_full_sync=True)
+    return True
+
+
+def begin(path: str, key: str, endpoint: str) -> int | None:
+    """Opens and syncs; returns the UTC offset the apps stored, read before the
+    scheduler replaces it with this process's own"""
+    global session
+    col = Collection(path)
+    session = Session(col=col, auth=SyncAuth(hkey=key, endpoint=endpoint))
+    try:
+        _ = sync()
+    except BaseException:
+        end(upload=False)
+        raise
+    # Media downloads in the background while cards are studied
+    col.sync_media(opened().auth)
+    return cast(int | None, col.get_config("localOffset", None))
+
+
+def end(upload: bool) -> None:
+    global session
+    if upload:
+        _ = sync()
+    opened().col.close()
+    session = None
+
+
+def flatten(node: DeckTreeNode) -> list[Deck]:
+    return [
+        deck
+        for child in node.children
+        for deck in [
+            Deck(
+                id=child.deck_id,
+                name=child.name,
+                level=child.level,
+                new=child.new_count,
+                learning=child.learn_count,
+                review=child.review_count,
+            ),
+            *flatten(child),
+        ]
+    ]
+
+
+def decks() -> list[Deck]:
+    _ = sync()
+    return flatten(opened().col.sched.deck_due_tree())
+
+
+# Template words that are not fields
+SPECIAL = {"FrontSide", "Tags", "Type", "Deck", "Subdeck", "Card", "CardFlag", "CardID"}
+
+
+def references(template: str) -> list[str]:
+    """Fields a template shows: `{{furigana:Reading}}` shows Reading, while the
+    conditionals `{{#X}}`, `{{^X}}` and `{{/X}}` show nothing themselves"""
+    found = cast(list[str], re.findall(r"\{\{([^}]+)\}\}", template))
+    names = [inner.split(":")[-1].strip() for inner in found if inner[0] not in "#^/"]
+    return [name for name in dict.fromkeys(names) if name not in SPECIAL]
+
+
+def files(tags: list[object]) -> list[str]:
+    return [tag.filename for tag in tags if isinstance(tag, SoundOrVideoTag)]
+
+
+def upcoming() -> Card | None:
+    state = opened()
+    queued = scheduler().get_queued_cards(fetch_limit=1)
+    if not queued.cards:
+        state.current = None
+        return None
+    top = queued.cards[0]
+    card = state.col.get_card(cast("CardId", top.card.id))
+    card.start_timer()
+    state.current = (state.col.decks.get_current_id(), card, top.states)
+    out = card.render_output(reload=True)
+    template = card.template()
+    front = references(str(template["qfmt"]))
+    labels = scheduler().describe_next_states(top.states)
+    return Card(
+        id=card.id,
+        question=out.question_text,
+        answer=out.answer_text,
+        css=out.css,
+        body_class=f"card card{card.ord + 1}",
+        buttons=[
+            Button(rating=rating, label=label)
+            for rating, label in enumerate(labels, start=1)
+        ],
+        counts=Counts(
+            new=queued.new_count,
+            learning=queued.learning_count,
+            review=queued.review_count,
+        ),
+        audio=Audio(
+            question=files(tags=list(out.question_av_tags)),
+            answer=files(tags=list(out.answer_av_tags)),
+        ),
+        fields=[Field(name=name, value=value) for name, value in card.note().items()],
+        front=front,
+        back=[name for name in references(str(template["afmt"])) if name not in front],
+    )
+
+
+def study(deck: int) -> Card | None:
+    _ = opened().col.decks.set_current(DeckId(deck))
+    return upcoming()
+
+
+def answer(card: int, rating: int) -> Card | None:
+    state = opened()
+    if state.current is None or state.current[1].id != card:
+        raise Stale()
+    deck, handed, states = state.current
+    # Sends the previous answer first, so only this one stays unsent: few answers
+    # are lost if an app forces a full sync, and this one can still be undone
+    if sync():
+        state.current = None
+        raise Stale()
+    # The sync may bring another app's current deck, and leaves Anki's queue stale:
+    # answered from it, an undo restores the card but not its place in the queue
+    _ = state.col.decks.set_current(deck)
+    queued = scheduler().get_queued_cards(fetch_limit=1).cards
+    # An app may have reviewed this very card meanwhile: answered or moved, it is stale
+    top = queued[0].card if queued else None
+    if top is None or top.id != handed.id or top.mtime_secs != handed.mod:
+        state.current = None
+        raise Stale()
+    _ = scheduler().answer_card(
+        scheduler().build_answer(card=handed, states=states, rating=RATINGS[rating - 1])
+    )
+    state.undoable = True
+    return upcoming()
+
+
+def undo() -> Card | None:
+    state = opened()
+    # Only the latest answer, never other steps Anki can undo, like choosing the deck
+    if state.undoable:
+        _ = state.col.undo()
+        state.undoable = False
+    return upcoming()

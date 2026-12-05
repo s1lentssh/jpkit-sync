@@ -40,8 +40,20 @@ class Sync:
             | numbered
             | {"PASSWORDS_HASHED": "1", "SYNC_BASE": str(self.base)}
         )
-        self.process = await asyncio.create_subprocess_exec(*COMMAND, env=env)
-        self.watcher = asyncio.create_task(self.watch(process=self.process))
+        process = await asyncio.create_subprocess_exec(*COMMAND, env=env)
+        self.process = process
+        self.watcher = asyncio.create_task(self.watch(process=process))
+        # Callers count on the new users syncing once this returns
+        port = int(os.environ.get("SYNC_PORT", "8080"))
+        while process.returncode is None:
+            try:
+                _, writer = await asyncio.open_connection(host="127.0.0.1", port=port)
+            except OSError:
+                await asyncio.sleep(0.05)
+                continue
+            writer.close()
+            await writer.wait_closed()
+            return
 
     async def watch(self, *, process: asyncio.subprocess.Process) -> None:
         code = await process.wait()
@@ -54,7 +66,8 @@ class Sync:
         process, self.process = self.process, None
         if process is None:
             return
-        process.send_signal(signal.SIGINT)
+        # SIGINT would stop it as fast, but its Python wrapper prints a traceback
+        process.send_signal(signal.SIGTERM)
         _ = await process.wait()
 
     async def replace(self, *, users: list[User]) -> None:

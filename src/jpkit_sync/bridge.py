@@ -1,32 +1,200 @@
+import asyncio
 import os
+import sqlite3
+from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path as FilePath
-from typing import Annotated
+from time import monotonic
+from typing import Annotated, cast
 
-from anki.errors import SyncError, SyncErrorKind
-from fastapi import FastAPI, Header, HTTPException, Path
+from fastapi import Body, FastAPI, Header, HTTPException, Path, Request
+from fastapi.responses import FileResponse, JSONResponse
 
-from jpkit_sync.decks import Deck, decks
+from jpkit_sync import worker
 from jpkit_sync.users import NAME
+from jpkit_sync.worker import Card, Deck, Refused, Stale
+
+# Seconds without a request before a user's worker syncs, closes and exits
+IDLE = 60
+
+
+@dataclass
+class Session:
+    pool: ProcessPoolExecutor
+    key: str
+    used: float
+    expiry: asyncio.Task[None] | None = None
+
+
+sessions: dict[str, Session] = {}
+# The deck each user studies, kept across workers: a fresh one hands out its top card
+# again, so an answer after a long look at a card (its worker closed) still finds it
+studied: dict[str, int] = {}
+locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def data() -> FilePath:
+    return FilePath(os.environ.get("DATA_PATH", "/data"))
+
+
+def zone(offset: int | None) -> str:
+    """A POSIX TZ for Anki's offset; both count west of UTC: UTC+9 is -540, `UTC-9`"""
+    if offset is None:
+        return "UTC"
+    sign = "-" if offset < 0 else "+"
+    return f"UTC{sign}{abs(offset) // 60}:{abs(offset) % 60:02d}"
+
+
+def stored(path: FilePath) -> int | None:
+    """The offset the apps stored, read without Anki, which would replace it"""
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path)) as db:
+        query = "SELECT val FROM config WHERE key = 'localOffset'"
+        row = cast(tuple[bytes] | None, db.execute(query).fetchone())
+    return None if row is None else int(row[0])
+
+
+async def submit[T](
+    pool: ProcessPoolExecutor, call: Callable[..., T], **kwargs: object
+) -> T:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(pool, partial(worker.run, call, **kwargs))
+
+
+async def begin(name: str, key: str) -> Session:
+    folder = data() / name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "collection.anki2"
+    offset = stored(path)
+    pool = ProcessPoolExecutor(
+        max_workers=1, initializer=worker.start, initargs=(zone(offset),)
+    )
+    try:
+        found = await submit(
+            pool,
+            worker.begin,
+            path=str(path),
+            key=key,
+            endpoint=os.environ.get("SYNC_URL", "http://sync:8080/"),
+        )
+    except BaseException:
+        pool.shutdown()
+        raise
+    if found == offset:
+        return Session(pool=pool, key=key, used=monotonic())
+    # A fresh copy, or one whose apps moved: its timezone is known only now, and
+    # nothing has run the scheduler yet, so a worker started with it takes over
+    try:
+        await submit(pool, worker.end, upload=False)
+    finally:
+        pool.shutdown()
+    return await begin(name=name, key=key)
+
+
+async def expire(name: str, session: Session) -> None:
+    while True:
+        await asyncio.sleep(session.used + IDLE - monotonic())
+        async with locks[name]:
+            if monotonic() - session.used < IDLE:
+                continue
+            del sessions[name]
+            try:
+                await submit(session.pool, worker.end, upload=True)
+            finally:
+                session.pool.shutdown()
+            return
+
+
+async def call[T](name: str, key: str, call: Callable[..., T], **kwargs: object) -> T:
+    async with locks[name]:
+        session = sessions.get(name)
+        if session is None:
+            session = sessions[name] = await begin(name=name, key=key)
+            session.expiry = asyncio.create_task(expire(name=name, session=session))
+            if name in studied:
+                _ = await submit(session.pool, worker.study, deck=studied[name])
+        if session.key != key:
+            raise Refused()
+        session.used = monotonic()
+        try:
+            return await submit(session.pool, call, **kwargs)
+        except BrokenProcessPool:
+            # The next request starts a fresh worker
+            del sessions[name]
+            assert session.expiry is not None
+            _ = session.expiry.cancel()
+            raise
+
 
 app = FastAPI()
 
+Name = Annotated[str, Path(pattern=NAME)]
+Key = Annotated[str, Header(alias="x-sync-key")]
+
+
+@app.exception_handler(Refused)
+async def refused(_request: Request, _error: Exception) -> JSONResponse:
+    return JSONResponse(status_code=401, content={"detail": "Wrong sync key"})
+
+
+@app.exception_handler(Stale)
+async def stale(_request: Request, _error: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "Not the current card"})
+
 
 @app.get("/users/{name}/decks")
-async def get(
-    name: Annotated[str, Path(pattern=NAME)],
-    key: Annotated[str, Header(alias="x-sync-key")],
-) -> list[Deck]:
-    try:
-        return await decks(
-            name=name,
-            key=key,
-            data=FilePath(os.environ.get("DATA_PATH", "/data")),
-            endpoint=os.environ.get("SYNC_URL", "http://sync:8080/"),
-        )
-    except SyncError as error:
-        if error.kind != SyncErrorKind.AUTH:
-            raise
-        raise HTTPException(status_code=401, detail="Wrong sync key") from error
+async def decks(name: Name, key: Key) -> list[Deck]:
+    return await call(name=name, key=key, call=worker.decks)
+
+
+@app.get("/users/{name}/decks/{deck}/card")
+async def study(name: Name, deck: int, key: Key) -> Card | None:
+    studied[name] = deck
+    return await call(name=name, key=key, call=worker.study, deck=deck)
+
+
+@app.post("/users/{name}/cards/{card}/answer")
+async def answer(
+    name: Name,
+    card: int,
+    rating: Annotated[int, Body(embed=True, ge=1, le=4)],
+    key: Key,
+) -> Card | None:
+    return await call(name=name, key=key, call=worker.answer, card=card, rating=rating)
+
+
+@app.post("/users/{name}/undo")
+async def undo(name: Name, key: Key) -> Card | None:
+    return await call(name=name, key=key, call=worker.undo)
+
+
+@app.post("/users/{name}/finish", status_code=204)
+async def finish(name: Name) -> None:
+    async with locks[name]:
+        session = sessions.pop(name, None)
+        if session is None:
+            return
+        assert session.expiry is not None
+        _ = session.expiry.cancel()
+        try:
+            await submit(session.pool, worker.end, upload=True)
+        finally:
+            session.pool.shutdown()
+
+
+@app.get("/users/{name}/media/{file}")
+async def media(name: Name, file: str) -> FileResponse:
+    path = data() / name / "collection.media" / file
+    # A bare file name only, nothing that climbs out of the media folder
+    if FilePath(file).name != file or file.startswith(".") or not path.is_file():
+        raise HTTPException(status_code=404, detail="No such file")
+    return FileResponse(path)
 
 
 @app.get("/health")

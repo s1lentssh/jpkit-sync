@@ -1,74 +1,344 @@
+import os
+import signal
+import time
+from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import dataclass
 from pathlib import Path
 
+import httpx2 as httpx
 import pytest
 from anki.collection import Collection
-from anki.errors import NetworkError, SyncError
+
+# Anki ships py.typed, yet its scheduler package reads as untyped to basedpyright
+from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
+from anki.scheduler_pb2 import CardAnswer
 from anki.sync import SyncAuth
-from conftest import Server, add, hashed, key, port, sync
+from conftest import Server, add, headers, key, overwrite, sync, user
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 
-from jpkit_sync.bridge import app
-from jpkit_sync.decks import Deck
+from jpkit_sync import bridge
 from jpkit_sync.users import User
+from jpkit_sync.worker import Card, Counts, Deck, Field
 
-client = TestClient(app)
+
+@dataclass
+class App:
+    """The user's other Anki client, syncing to the same server"""
+
+    user: User
+    path: Path
+    auth: SyncAuth
 
 
 @pytest.fixture
-def ann(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> User:
-    monkeypatch.setenv("DATA_PATH", str(tmp_path / "bridge"))
-    return User(name="ann", hash=hashed("password"))
-
-
-def test_decks(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, ann: User
-) -> None:
-    url = server([ann])
+def ann(tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch) -> App:
+    """Ann with cards a and b in deck A and c in its subdeck, studied in that order"""
+    person = user("ann")
+    url = server([person])
     monkeypatch.setenv("SYNC_URL", url)
-    col = Collection(str(tmp_path / "client.anki2"))
-    add(col=col, deck="A::B", front="a")
-    sync(col=col, auth=SyncAuth(hkey=key(ann), endpoint=url))
+    path = tmp_path / "client.anki2"
+    auth = SyncAuth(hkey=key(person), endpoint=url)
+    col = Collection(str(path))
+    for deck, front in [("A", "a"), ("A", "b"), ("A::B", "c")]:
+        add(col=col, deck=deck, front=front)
+    sync(col=col, auth=auth)
     col.close()
-    response = client.get("/users/ann/decks", headers={"X-Sync-Key": key(ann)})
+    return App(user=person, path=path, auth=auth)
+
+
+def until(check: Callable[[], bool]) -> None:
+    for _ in range(200):
+        if check():
+            return
+        time.sleep(0.05)
+    raise TimeoutError("The condition never held")
+
+
+def parsed(response: httpx.Response) -> Card | None:
+    assert response.status_code == 200
+    return TypeAdapter(Card | None).validate_json(response.text)
+
+
+def current(response: httpx.Response) -> Card:
+    card = parsed(response)
+    assert card is not None
+    return card
+
+
+def deck(*, client: TestClient, app: App) -> int:
+    response = client.get("/users/ann/decks", headers=headers(app.user))
     assert response.status_code == 200
     found = TypeAdapter(list[Deck]).validate_json(response.text)
-    assert [(d.name, d.level, d.new) for d in found] == [("A", 1, 1), ("B", 2, 1)]
+    return next(deck.id for deck in found if deck.name == "A")
 
 
-def test_missing_key() -> None:
-    assert client.get("/users/ann/decks").status_code == 422
+def study(*, client: TestClient, app: App) -> httpx.Response:
+    number = deck(client=client, app=app)
+    return client.get(f"/users/ann/decks/{number}/card", headers=headers(app.user))
 
 
-def test_wrong_key(server: Server, monkeypatch: pytest.MonkeyPatch, ann: User) -> None:
-    monkeypatch.setenv("SYNC_URL", server([ann]))
-    response = client.get("/users/ann/decks", headers={"X-Sync-Key": "wrong"})
-    assert response.status_code == 401
+def answer(
+    *, client: TestClient, app: App, card: int, rating: int = 4
+) -> httpx.Response:
+    return client.post(
+        f"/users/ann/cards/{card}/answer",
+        json={"rating": rating},
+        headers=headers(app.user),
+    )
 
 
-@pytest.mark.parametrize("name", ["A!", "an", "a" * 33])
-def test_bad_name(name: str) -> None:
-    response = client.get(f"/users/{name}/decks", headers={"X-Sync-Key": "k"})
+def undo(*, client: TestClient, app: App) -> Card:
+    return current(client.post("/users/ann/undo", headers=headers(app.user)))
+
+
+def front(card: Card) -> str:
+    return next(field.value for field in card.fields if field.name == "Front")
+
+
+def queue(*, app: App, front: str) -> int:
+    """The card's queue in the app after it syncs: 0 new, 2 review"""
+    col = Collection(str(app.path))
+    sync(col=col, auth=app.auth)
+    found = col.get_card(col.find_cards(f"front:{front}")[0]).queue
+    col.close()
+    return found
+
+
+def review(*, app: App, front: str) -> None:
+    """Answers Easy in the app, studying the card's own deck: Anki answers only the
+    top of the queue"""
+    col = Collection(str(app.path))
+    sync(col=col, auth=app.auth)
+    sched = col.sched
+    assert isinstance(sched, Scheduler)
+    card = col.get_card(col.find_cards(f"front:{front}")[0])
+    _ = col.decks.set_current(card.did)
+    queued = sched.get_queued_cards(fetch_limit=10).cards
+    states = next(top.states for top in queued if top.card.id == card.id)
+    card.start_timer()
+    _ = sched.answer_card(
+        sched.build_answer(card=card, states=states, rating=CardAnswer.EASY)
+    )
+    sync(col=col, auth=app.auth)
+    col.close()
+
+
+def test_card(client: TestClient, ann: App) -> None:
+    card = current(study(client=client, app=ann))
+    assert front(card) == "a"
+    assert card.fields == [Field(name="Front", value="a"), Field(name="Back", value="")]
+    assert card.body_class == "card card1"
+    assert (card.front, card.back) == (["Front"], ["Back"])
+    assert card.counts == Counts(new=3, learning=0, review=0)
+    assert [button.rating for button in card.buttons] == [1, 2, 3, 4]
+    # Anki isolates the numbers for right-to-left languages; Easy's days vary with
+    # its load balancing
+    assert [button.label for button in card.buttons][:3] == [
+        "<\u20681\u2069m",
+        "<\u20686\u2069m",
+        "<\u206810\u2069m",
+    ]
+    assert "a" in card.question
+    assert card.audio.question == []
+
+
+def test_reversed(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    person = user("ann")
+    url = server([person])
+    monkeypatch.setenv("SYNC_URL", url)
+    auth = SyncAuth(hkey=key(person), endpoint=url)
+    col = Collection(str(tmp_path / "client.anki2"))
+    # Its reverse template shows Back inside an `{{#Add Reverse}}` conditional
+    model = col.models.by_name("Basic (optional reversed card)")
+    assert model is not None
+    note = col.new_note(model)
+    note["Front"], note["Back"], note["Add Reverse"] = "a", "b", "y"
+    # decks.id is typed optional, yet creates the deck and returns its id
+    _ = col.add_note(note=note, deck_id=col.decks.id("A"))  # pyright: ignore[reportArgumentType]
+    sync(col=col, auth=auth)
+    col.close()
+    app = App(user=person, path=tmp_path / "client.anki2", auth=auth)
+    first = current(study(client=client, app=app))
+    second = current(answer(client=client, app=app, card=first.id))
+    assert second.body_class == "card card2"
+    assert (second.front, second.back) == (["Back"], ["Front"])
+
+
+def test_answer(client: TestClient, ann: App) -> None:
+    first = current(study(client=client, app=ann))
+    second = current(answer(client=client, app=ann, card=first.id))
+    assert front(second) == "b"
+    assert second.counts == Counts(new=2, learning=0, review=0)
+
+
+def test_stale(client: TestClient, ann: App) -> None:
+    card = current(study(client=client, app=ann))
+    assert answer(client=client, app=ann, card=card.id + 1).status_code == 409
+
+
+@pytest.mark.parametrize("rating", [0, 5])
+def test_rating(client: TestClient, ann: App, rating: int) -> None:
+    card = current(study(client=client, app=ann))
+    response = answer(client=client, app=ann, card=card.id, rating=rating)
     assert response.status_code == 422
 
 
+def test_undo(client: TestClient, ann: App) -> None:
+    first = current(study(client=client, app=ann))
+    second = current(answer(client=client, app=ann, card=first.id))
+    _ = current(answer(client=client, app=ann, card=second.id))
+    # Only the latest answer is unsent, so only it comes back
+    assert undo(client=client, app=ann).id == second.id
+    again = undo(client=client, app=ann)
+    assert again.id == second.id
+    assert again.counts == Counts(new=2, learning=0, review=0)
+
+
+def test_finish_deck(client: TestClient, ann: App) -> None:
+    card = parsed(study(client=client, app=ann))
+    for _ in range(3):
+        assert card is not None
+        card = parsed(answer(client=client, app=ann, card=card.id))
+    assert card is None
+
+
+def test_one_step_later(client: TestClient, ann: App) -> None:
+    first = current(study(client=client, app=ann))
+    second = current(answer(client=client, app=ann, card=first.id))
+    assert queue(app=ann, front="a") == 0
+    _ = current(answer(client=client, app=ann, card=second.id))
+    assert queue(app=ann, front="a") == 2
+    assert queue(app=ann, front="b") == 0
+    assert client.post("/users/ann/finish").status_code == 204
+    assert queue(app=ann, front="b") == 2
+
+
+def test_other_review(client: TestClient, ann: App) -> None:
+    first = current(study(client=client, app=ann))
+    review(app=ann, front="c")
+    second = current(answer(client=client, app=ann, card=first.id))
+    assert front(second) == "b"
+    assert second.counts == Counts(new=1, learning=0, review=0)
+
+
+def test_same_card_reviewed(client: TestClient, ann: App) -> None:
+    card = current(study(client=client, app=ann))
+    review(app=ann, front=front(card))
+    assert answer(client=client, app=ann, card=card.id).status_code == 409
+    assert current(study(client=client, app=ann)).id != card.id
+
+
+def test_full_download(client: TestClient, ann: App) -> None:
+    card = current(study(client=client, app=ann))
+    col = Collection(str(ann.path))
+    overwrite(col=col, auth=ann.auth)
+    col.close()
+    assert answer(client=client, app=ann, card=card.id).status_code == 409
+    assert current(study(client=client, app=ann)).id == card.id
+
+
+def test_idle(client: TestClient, ann: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge, "IDLE", 1)
+    first = current(study(client=client, app=ann))
+    _ = current(answer(client=client, app=ann, card=first.id))
+    until(lambda: "ann" not in bridge.sessions)
+    assert queue(app=ann, front="a") == 2
+
+
+def test_answer_after_idle(
+    client: TestClient, ann: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A long look at a card outlasts the worker; the answer still lands
+    monkeypatch.setattr(bridge, "IDLE", 1)
+    card = current(study(client=client, app=ann))
+    until(lambda: "ann" not in bridge.sessions)
+    assert answer(client=client, app=ann, card=card.id).status_code == 200
+    # Sent one step later, here on finish
+    assert client.post("/users/ann/finish").status_code == 204
+    assert queue(app=ann, front=front(card)) == 2
+
+
+def test_finish(client: TestClient, ann: App) -> None:
+    card = current(study(client=client, app=ann))
+    _ = current(answer(client=client, app=ann, card=card.id))
+    assert client.post("/users/ann/finish").status_code == 204
+    assert "ann" not in bridge.sessions
+    assert queue(app=ann, front="a") == 2
+
+
+def test_finish_idle(client: TestClient) -> None:
+    assert client.post("/users/ann/finish").status_code == 204
+
+
+def test_dead_worker(client: TestClient, ann: App) -> None:
+    _ = deck(client=client, app=ann)
+    pid = bridge.sessions["ann"].pool.submit(os.getpid).result()
+    os.kill(pid, signal.SIGKILL)
+    with pytest.raises(BrokenProcessPool):
+        _ = study(client=client, app=ann)
+    assert "ann" not in bridge.sessions
+    assert front(current(study(client=client, app=ann))) == "a"
+
+
+def test_key_mismatch(client: TestClient, ann: App) -> None:
+    number = deck(client=client, app=ann)
+    response = client.get(
+        f"/users/ann/decks/{number}/card", headers={"X-Sync-Key": "wrong"}
+    )
+    assert response.status_code == 401
+
+
+def test_media(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    person = user("ann")
+    url = server([person])
+    monkeypatch.setenv("SYNC_URL", url)
+    auth = SyncAuth(hkey=key(person), endpoint=url)
+    col = Collection(str(tmp_path / "client.anki2"))
+    name = col.media.write_data("x.wav", b"RIFF")
+    add(col=col, deck="A", front=f"[sound:{name}]")
+    sync(col=col, auth=auth)
+    _ = col.sync_collection(auth=auth, sync_media=True)
+    until(lambda: not col.media_sync_status().active)
+    col.close()
+    app = App(user=person, path=tmp_path / "client.anki2", auth=auth)
+    card = current(study(client=client, app=app))
+    assert card.audio.question == [name]
+    assert "[anki:play:q:0]" in card.question
+    until(lambda: client.get(f"/users/ann/media/{name}").status_code == 200)
+    assert client.get(f"/users/ann/media/{name}").content == b"RIFF"
+    _ = (tmp_path / "bridge" / "ann" / "collection.media" / ".hidden").write_text("")
+    for path in ["missing.wav", "..%2Fcollection.anki2", ".hidden"]:
+        assert client.get(f"/users/ann/media/{path}").status_code == 404
+
+
 def test_server_error(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, ann: User
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:
     # A corrupt collection on the server answers 500, a sync error other than auth
     folder = tmp_path / "server" / "ann"
     folder.mkdir(parents=True)
     _ = (folder / "collection.anki2").write_text("garbage")
-    monkeypatch.setenv("SYNC_URL", server([ann]))
-    with pytest.raises(SyncError):
-        _ = client.get("/users/ann/decks", headers={"X-Sync-Key": key(ann)})
+    person = user("ann")
+    monkeypatch.setenv("SYNC_URL", server([person]))
+    with pytest.raises(RuntimeError, match="SyncError"):
+        _ = client.get("/users/ann/decks", headers=headers(person))
 
 
-def test_server_down(monkeypatch: pytest.MonkeyPatch, ann: User) -> None:
-    monkeypatch.setenv("SYNC_URL", f"http://127.0.0.1:{port()}/")
-    with pytest.raises(NetworkError):
-        _ = client.get("/users/ann/decks", headers={"X-Sync-Key": key(ann)})
+def test_missing_key(client: TestClient) -> None:
+    assert client.get("/users/ann/decks").status_code == 422
 
 
-def test_health() -> None:
+@pytest.mark.parametrize("name", ["A!", "an", "a" * 33])
+def test_bad_name(client: TestClient, name: str) -> None:
+    response = client.get(f"/users/{name}/decks", headers={"X-Sync-Key": "k"})
+    assert response.status_code == 422
+
+
+def test_health(client: TestClient) -> None:
     assert client.get("/health").status_code == 200

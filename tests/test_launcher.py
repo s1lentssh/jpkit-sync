@@ -18,10 +18,14 @@ from pydantic import BaseModel
 
 from jpkit_sync.users import User, load, save
 
-# Stands in for `python -m anki.syncserver`: records its env, exits 0 on SIGINT
+# Stands in for `python -m anki.syncserver`: records its env, listens on SYNC_PORT
+# like the real server, exits 0 on SIGTERM, or at once with STUB_EXIT
 STUB = """
-import json, os, signal, sys
+import json, os, signal, socket, sys
 from pathlib import Path
+
+if "STUB_EXIT" in os.environ:
+    sys.exit(int(os.environ["STUB_EXIT"]))
 
 folder = Path(__file__).parents[1]
 pid = os.getpid()
@@ -32,11 +36,12 @@ def interrupt(*_):
     sys.exit(0)
 
 
-signal.signal(signal.SIGINT, interrupt)
+signal.signal(signal.SIGTERM, interrupt)
 env = {k: v for k, v in os.environ.items() if k.startswith(("SYNC_", "PASSWORDS"))}
 temp = folder / f"{pid}.tmp"
 temp.write_text(json.dumps({"pid": pid, "env": env}))
 temp.replace(folder / f"{pid}.json")
+server = socket.create_server(("127.0.0.1", int(os.environ["SYNC_PORT"])))
 while True:
     signal.pause()
 """
@@ -83,6 +88,11 @@ def until(check: Callable[[], bool]) -> None:
         time.sleep(0.02)
 
 
+def listening(*, port: int) -> bool:
+    with socket.socket() as sock:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
 def dump(users: list[User]) -> list[dict[str, str]]:
     return [user.model_dump() for user in users]
 
@@ -105,18 +115,28 @@ def launch(tmp_path: Path) -> Iterator[Launch]:
         if users:
             save(path=data / "users", users=users)
         number = int(env.get("PORT") or port())
+        # Two free ports in a row can be the same one, which the stub would then take
+        sync = port()
+        while sync == number:
+            sync = port()
         log = tmp_path / "log"
         with log.open("wb") as file:
             process = subprocess.Popen(
                 [sys.executable, "-m", "jpkit_sync.launcher"],
                 env=os.environ
-                | {"DATA_PATH": str(data), "PORT": str(number), "PYTHONPATH": str(stub)}
+                | {
+                    "DATA_PATH": str(data),
+                    "PORT": str(number),
+                    "PYTHONPATH": str(stub),
+                    "SYNC_PORT": str(sync),
+                }
                 | env,
                 stdout=file,
                 stderr=file,
             )
         processes.append(process)
-        wait(port=number)
+        # A launcher whose child fails exits without ever serving
+        until(check=lambda: process.poll() is not None or listening(port=number))
         return Launcher(
             process=process,
             url=f"http://127.0.0.1:{number}",
@@ -195,6 +215,19 @@ def test_exits_when_child_dies(launch: Launch) -> None:
     os.kill(launcher.children()[0].pid, signal.SIGKILL)
     assert launcher.process.wait(timeout=10) == 1
     assert "Sync server exited with code -9" in launcher.log.read_text()
+
+
+def test_exits_when_child_fails_to_start(launch: Launch) -> None:
+    launcher = launch(users=[ann], env={"STUB_EXIT": "3"})
+    assert launcher.process.wait(timeout=10) == 1
+    assert "Sync server exited with code 3" in launcher.log.read_text()
+
+
+def test_put_returns_once_serving(launch: Launch) -> None:
+    launcher = launch(users=[], env={})
+    assert launcher.put(body=dump(users=[ann])) == 204
+    [child] = launcher.children()
+    assert listening(port=int(child.env["SYNC_PORT"]))
 
 
 def test_port_taken(launch: Launch) -> None:
