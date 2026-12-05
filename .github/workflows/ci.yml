@@ -1,0 +1,72 @@
+name: CI
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+        branches: [main]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    lint:
+        name: Lint
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v5
+
+            - uses: astral-sh/setup-uv@v8.1.0
+              with:
+                  enable-cache: true
+                  save-cache: false
+
+            - name: Setup
+              run: uv sync --locked --all-groups
+
+            - name: Lint
+              run: make lint
+
+    test:
+        name: Test
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v5
+
+            - uses: astral-sh/setup-uv@v8.1.0
+              with:
+                  enable-cache: true
+
+            - name: Setup
+              run: uv sync --locked --all-groups
+
+            - name: Test
+              run: make test
+
+    publish:
+        name: Publish
+        needs: [lint, test]
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            packages: write
+        concurrency:
+            group: publish
+            cancel-in-progress: false
+        steps:
+            - uses: actions/checkout@v5
+
+            - name: Login
+              run: echo "$GH_TOKEN" | docker login ghcr.io --username "$OWNER" --password-stdin
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  OWNER: ${{ github.repository_owner }}
+
+            - name: Publish
+              run: make build push

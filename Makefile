@@ -1,4 +1,4 @@
-.PHONY: test lint build
+.PHONY: test lint build push
 
 IMAGE ?= ghcr.io/s1lentssh/jpkit-sync:latest
 
@@ -10,3 +10,6 @@ lint:
 
 build:
 	docker build -t $(IMAGE) .
+
+push:
+	docker push $(IMAGE)

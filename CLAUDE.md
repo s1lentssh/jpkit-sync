@@ -18,6 +18,7 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 - `make test`: pytest, `--cov-fail-under=100` with branch coverage (the user's gate)
 - `make lint`: ruff format check, ruff, basedpyright on `src tests` (exits non-zero on warnings too)
 - `make build`: image `ghcr.io/s1lentssh/jpkit-sync:latest`, used by jpkit-core's compose
+- CI (`.github/workflows/ci.yml`): lint, test, then `make build push` on `main`. The GHCR package is private; jpkit-core's deploy pulls it because the package grants the jpkit-core repository read access ("Manage Actions access")
 
 ## Facts worth keeping
 

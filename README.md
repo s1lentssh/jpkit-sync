@@ -51,4 +51,4 @@ volumes:
 
 - `make test`: pytest with 100% branch coverage required; most tests run the real sync server
 - `make lint`: ruff and basedpyright
-- `make build`: builds the image as `ghcr.io/s1lentssh/jpkit-sync:latest`
+- `make build`: builds the image as `ghcr.io/s1lentssh/jpkit-sync:latest`; CI lints, tests and pushes it on `main`
