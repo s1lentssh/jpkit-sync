@@ -1,0 +1,54 @@
+# jpkit-sync
+
+A self-hosted Anki sync server for a few friends, plus a bridge that reads their synced decks for [jpkit.dev](https://jpkit.dev). Built on [Anki](https://github.com/ankitects/anki) (AGPL-3.0-or-later), and licensed the same.
+
+One image, two services:
+
+- `sync`: runs the stock Anki sync server (`python -m anki.syncserver`, port 8080) as a child process and owns its user list (port 8001)
+  - `PUT /users` with `[{"name": ..., "hash": ...}]`: saves the list to `$DATA_PATH/users` and restarts the server; an unchanged list does nothing
+  - `GET /health`
+  - if the server dies by itself the service exits non-zero and Docker restarts it
+- `bridge`: one more sync client per user, keeping a rebuildable copy of each collection (port 8000)
+  - `GET /users/{name}/decks` with the user's sync key in `X-Sync-Key`: `[{id, name, level, new, learning, review}]`, 401 for a wrong key
+  - `GET /health`
+
+Neither service has a login: both must be reachable only from jpkit's backend. The Anki apps reach the sync server's `/sync/` and `/msync/` paths through a reverse proxy.
+
+Users never reach this side as plain passwords:
+
+- `hash` is `$pbkdf2-sha256$i=<rounds>,l=32$<salt>$<digest>` (standard base64 without `=`); the server runs with `PASSWORDS_HASHED=1`
+- the sync key is `sha1("<name>:<hash>")` in hex, the same key the server hands an app at login
+- names match `[a-z0-9_-]{3,32}`
+
+## Settings
+
+| Env | Default | Used by |
+|---|---|---|
+| `DATA_PATH` | `/data` | both: `users` and `sync/` for the server, a folder per user for the bridge |
+| `PORT` | `8001` | sync |
+| `SYNC_URL` | `http://sync:8080/` | bridge |
+| `SYNC_HOST`, `SYNC_PORT`, `MAX_SYNC_PAYLOAD_MEGS` | Anki's | passed through to the sync server |
+
+## Run
+
+```yaml
+services:
+  sync:
+    image: ghcr.io/s1lentssh/jpkit-sync:latest
+    command: python -m jpkit_sync.launcher
+    restart: unless-stopped
+    volumes: [sync:/data]
+  bridge:
+    image: ghcr.io/s1lentssh/jpkit-sync:latest
+    restart: unless-stopped
+    volumes: [bridge:/data]
+volumes:
+  sync:
+  bridge:
+```
+
+## Develop
+
+- `make test`: pytest with 100% branch coverage required; most tests run the real sync server
+- `make lint`: ruff and basedpyright
+- `make build`: builds the image as `ghcr.io/s1lentssh/jpkit-sync:latest`

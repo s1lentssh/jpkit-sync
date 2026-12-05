@@ -1,0 +1,42 @@
+[project]
+name = "jpkit-sync"
+version = "0.1.0"
+description = "Self-hosted Anki sync server and a bridge that reads synced decks"
+license = "AGPL-3.0-or-later"
+authors = [
+    { name = "s1lentssh", email = "s1lent.ssh@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "anki>=26.9.5",
+    "fastapi>=0.165.2",
+    "uvicorn>=0.55.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.21,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.40.2",
+    "httpx2>=2.18.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=jpkit_sync --cov-branch --cov-report=term-missing --cov-fail-under=100"
+
+[tool.coverage.run]
+# The launcher is tested as a process
+patch = ["subprocess"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "RUF"]
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["src"]
