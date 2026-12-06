@@ -17,7 +17,7 @@ from anki.errors import BackendError, SyncError, SyncErrorKind
 
 # Anki ships py.typed, yet its scheduler package reads as untyped to basedpyright
 from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
-from anki.scheduler_pb2 import CardAnswer, SchedulingStates
+from anki.scheduler_pb2 import CardAnswer, CustomStudyRequest, SchedulingStates
 from anki.sound import SoundOrVideoTag
 from anki.sync import SyncAuth
 from pydantic import BaseModel
@@ -284,6 +284,13 @@ def upcoming() -> Card | None:
 def study(deck: int) -> Card | None:
     _ = opened().col.decks.set_current(DeckId(deck))
     return upcoming()
+
+
+def extend(deck: int, new: int) -> Card | None:
+    """Raises a deck's new card limit for today, Anki's custom study, and goes on"""
+    request = CustomStudyRequest(deck_id=deck, new_limit_delta=new)
+    _ = scheduler().custom_study(request)
+    return study(deck=deck)
 
 
 def answer(card: int, rating: int) -> Card | None:

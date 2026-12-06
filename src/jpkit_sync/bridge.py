@@ -164,6 +164,17 @@ async def study(name: Name, deck: int, key: Key) -> Card | None:
     return await call(name=name, key=key, call=worker.study, deck=deck)
 
 
+@app.post("/users/{name}/decks/{deck}/extend")
+async def extend(
+    name: Name,
+    deck: int,
+    new: Annotated[int, Body(embed=True, ge=1, le=999)],
+    key: Key,
+) -> Card | None:
+    studied[name] = deck
+    return await call(name=name, key=key, call=worker.extend, deck=deck, new=new)
+
+
 @app.post("/users/{name}/cards/{card}/answer")
 async def answer(
     name: Name,

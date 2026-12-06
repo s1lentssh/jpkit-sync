@@ -320,6 +320,26 @@ def test_stats_empty(
     )
 
 
+def test_extend(client: TestClient, ann: App) -> None:
+    col = Collection(str(ann.path))
+    number = col.decks.id_for_name("A")
+    assert number is not None
+    config = col.decks.config_dict_for_deck_id(number)
+    config["new"]["perDay"] = 1
+    col.decks.update_config(config)
+    sync(col=col, auth=ann.auth)
+    col.close()
+    first = current(study(client=client, app=ann))
+    assert parsed(answer(client=client, app=ann, card=first.id)) is None
+    url = f"/users/ann/decks/{number}/extend"
+    assert (
+        client.post(url, json={"new": 0}, headers=headers(ann.user)).status_code == 422
+    )
+    more = current(client.post(url, json={"new": 1}, headers=headers(ann.user)))
+    assert more.id != first.id
+    assert more.counts.new == 1
+
+
 def test_finish(client: TestClient, ann: App) -> None:
     card = current(study(client=client, app=ann))
     _ = current(answer(client=client, app=ann, card=card.id))
