@@ -340,6 +340,26 @@ def test_extend(client: TestClient, ann: App) -> None:
     assert more.counts.new == 1
 
 
+def test_undo_before_studying(client: TestClient, ann: App) -> None:
+    # Nothing answered and nothing on screen: undo just hands out a card
+    _ = deck(client=client, app=ann)
+    assert client.post("/users/ann/undo", headers=headers(ann.user)).status_code == 200
+
+
+def test_mixed_new_and_reviews(client: TestClient, ann: App) -> None:
+    # Anki mixes new cards between reviews, and a queue rebuilt after the sync orders
+    # them differently from the one a card was handed out from: every card still answers
+    mature(app=ann, front="a")
+    mature(app=ann, front="c")
+    card = parsed(study(client=client, app=ann))
+    seen = 0
+    while card is not None:
+        response = answer(client=client, app=ann, card=card.id)
+        assert response.status_code == 200
+        card, seen = parsed(response), seen + 1
+    assert seen == 3
+
+
 def test_finish(client: TestClient, ann: App) -> None:
     card = current(study(client=client, app=ann))
     _ = current(answer(client=client, app=ann, card=card.id))

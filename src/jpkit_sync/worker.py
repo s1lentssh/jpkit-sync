@@ -17,7 +17,12 @@ from anki.errors import BackendError, SyncError, SyncErrorKind
 
 # Anki ships py.typed, yet its scheduler package reads as untyped to basedpyright
 from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
-from anki.scheduler_pb2 import CardAnswer, CustomStudyRequest, SchedulingStates
+from anki.scheduler_pb2 import (
+    CardAnswer,
+    CustomStudyRequest,
+    QueuedCards,
+    SchedulingStates,
+)
 from anki.sound import SoundOrVideoTag
 from anki.sync import SyncAuth
 from pydantic import BaseModel
@@ -107,7 +112,7 @@ class Session:
     # against it
     current: tuple[DeckId, AnkiCard, SchedulingStates] | None = None
     # Whether the latest answer is still unsent, and so can be undone
-    undoable: bool = False
+    undoable: int | None = None
 
 
 session: Session | None = None
@@ -146,7 +151,7 @@ def sync() -> bool:
     state = opened()
     out = state.col.sync_collection(auth=state.auth, sync_media=False)
     # Anki clears its undo history on every sync
-    state.undoable = False
+    state.undoable = None
     # The server wins: any full sync is a download, even an upload to a wiped server
     if out.required in (out.NO_CHANGES, out.NORMAL_SYNC):
         return False
@@ -250,12 +255,18 @@ def upcoming() -> Card | None:
         return None
     top = queued.cards[0]
     card = state.col.get_card(cast("CardId", top.card.id))
+    return show(card=card, states=top.states, queued=queued)
+
+
+def show(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
+    """Hands a card out: it becomes the one an answer must be for"""
+    state = opened()
     card.start_timer()
-    state.current = (state.col.decks.get_current_id(), card, top.states)
+    state.current = (state.col.decks.get_current_id(), card, states)
     out = card.render_output(reload=True)
     template = card.template()
     front = references(str(template["qfmt"]))
-    labels = scheduler().describe_next_states(top.states)
+    labels = scheduler().describe_next_states(states)
     return Card(
         id=card.id,
         question=out.question_text,
@@ -303,26 +314,55 @@ def answer(card: int, rating: int) -> Card | None:
     if sync():
         state.current = None
         raise Stale()
-    # The sync may bring another app's current deck, and leaves Anki's queue stale:
-    # answered from it, an undo restores the card but not its place in the queue
+    # The sync may bring another app's current deck
     _ = state.col.decks.set_current(deck)
-    queued = scheduler().get_queued_cards(fetch_limit=1).cards
-    # An app may have reviewed this very card meanwhile: answered or moved, it is stale
-    top = queued[0].card if queued else None
-    if top is None or top.id != handed.id or top.mtime_secs != handed.mod:
+    # An app may have reviewed this very card meanwhile. The card itself is checked,
+    # not its place in Anki's queue: the sync empties the queue, and a rebuild orders
+    # cards differently when new and review cards mix
+    if schedule(state.col.get_card(handed.id)) != schedule(handed):
         state.current = None
         raise Stale()
     _ = scheduler().answer_card(
         scheduler().build_answer(card=handed, states=states, rating=RATINGS[rating - 1])
     )
-    state.undoable = True
+    state.undoable = handed.id
     return upcoming()
+
+
+def schedule(card: AnkiCard) -> tuple[int, ...]:
+    """What a review changes, to the second or not"""
+    return (
+        card.reps,
+        card.lapses,
+        card.type,
+        card.queue,
+        card.due,
+        card.ivl,
+        card.left,
+    )
 
 
 def undo() -> Card | None:
     state = opened()
     # Only the latest answer, never other steps Anki can undo, like choosing the deck
-    if state.undoable:
-        _ = state.col.undo()
-        state.undoable = False
-    return upcoming()
+    if state.undoable is None:
+        # Nothing to take back: the card on screen stays
+        if state.current is None:
+            return upcoming()
+        _, card, states = state.current
+        return show(
+            card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=1)
+        )
+    _ = state.col.undo()
+    restored = cast("CardId", state.undoable)
+    state.undoable = None
+    # The answer was taken from an empty queue, so Anki's queue misses the undo and its
+    # counts go stale; an operation on today's limits, here adding none, rebuilds it
+    deck = state.col.decks.get_current_id()
+    _ = scheduler().custom_study(CustomStudyRequest(deck_id=deck, new_limit_delta=0))
+    # A rebuilt queue need not put the restored card first, so it is handed out itself
+    card = state.col.get_card(restored)
+    states = state.col._backend.get_scheduling_states(card.id)  # pyright: ignore[reportPrivateUsage]: pylib has no public call for one card's states
+    return show(
+        card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=1)
+    )
