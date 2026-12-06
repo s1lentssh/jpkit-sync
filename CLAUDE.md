@@ -38,7 +38,7 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 
 ## Open items
 
-- Handoff notes for the decks feature (open bug, unverified iPhone checks, accepted risks, push order) live in `~/Work/jpkit-core/CLAUDE.md` under Open items
+- Handoff notes for the decks feature (state, unverified iPhone checks, accepted risks, push order) live in `~/Work/jpkit-core/CLAUDE.md` under Open items
 - `tests/test_launcher.py::test_real_server` failed once with "Nothing listens on port" and passed on reruns: a timing flake to watch
 - `test_stats` expects 0 seconds of study time, so a very slow machine could fail it
 
