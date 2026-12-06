@@ -17,8 +17,8 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 
 - `make test`: pytest, `--cov-fail-under=100` with branch coverage (the user's gate)
 - `make lint`: ruff format check, ruff, basedpyright on `src tests` (exits non-zero on warnings too)
-- `make build`: image `ghcr.io/s1lentssh/jpkit-sync:latest`, used by jpkit-core's compose
-- CI (`.github/workflows/ci.yml`): lint, test, then `make build push` on `main`. The GHCR package is private; jpkit-core's deploy pulls it because the package grants the jpkit-core repository read access ("Manage Actions access")
+- `make build`: image `ghcr.io/s1lentssh/jpkit-sync:latest`
+- CI (`.github/workflows/ci.yml`): lint, test, then `make build push` on `main`. The GHCR package is private
 
 ## Facts worth keeping
 
@@ -39,13 +39,12 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 
 ## Open items
 
-- Handoff notes for the decks feature (state, unverified iPhone checks, accepted risks, push order) live in `~/Work/jpkit-core/CLAUDE.md` under Open items
 - `tests/test_launcher.py::test_real_server` failed once with "Nothing listens on port" and passed on reruns: a timing flake to watch
 - `test_stats` expects 0 seconds of study time, so a very slow machine could fail it
 
 ## Conventions
 
 - Flat modules, no hexagonal layout (user's choice)
-- Never commit or push unless asked, then without attribution; each commit includes its CLAUDE.md update (here and the handoff in jpkit-core), so a push leaves the trees clean and current
+- Never commit or push unless asked, then without attribution; each commit includes its CLAUDE.md update, so a push leaves the tree clean and current
 - Typed signatures, named arguments, early returns, one-word names, failures propagate, comments only for the why (capital first letter, no trailing period), no long dashes
 - Never change lint or type config unasked; ignores are rule-specific with a reason
