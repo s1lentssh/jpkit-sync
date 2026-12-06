@@ -77,6 +77,9 @@ class Card(BaseModel):
     # Field names the card's front shows, and the other ones its back shows
     front: list[str]
     back: list[str]
+    # The card queued after this one, preloaded by the page and handed out after the
+    # answer, whatever Anki's queue puts first by then
+    next: Card | None = None
 
 
 class Stats(BaseModel):
@@ -111,6 +114,8 @@ class Session:
     # The card handed out last, with its deck and states, so an answer can be checked
     # against it
     current: tuple[DeckId, AnkiCard, SchedulingStates] | None = None
+    # The card that came along with it, handed out after its answer
+    following: CardId | None = None
     # Whether the latest answer is still unsent, and so can be undone
     undoable: int | None = None
 
@@ -249,7 +254,7 @@ def files(tags: list[object]) -> list[str]:
 
 def upcoming() -> Card | None:
     state = opened()
-    queued = scheduler().get_queued_cards(fetch_limit=1)
+    queued = scheduler().get_queued_cards(fetch_limit=2)
     if not queued.cards:
         state.current = None
         return None
@@ -259,10 +264,23 @@ def upcoming() -> Card | None:
 
 
 def show(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
-    """Hands a card out: it becomes the one an answer must be for"""
+    """Hands a card out: it becomes the one an answer must be for, and the card
+    queued after it comes along"""
     state = opened()
     card.start_timer()
     state.current = (state.col.decks.get_current_id(), card, states)
+    after = next((top for top in queued.cards if top.card.id != card.id), None)
+    shown = render(card=card, states=states, queued=queued)
+    if after is None:
+        state.following = None
+        return shown
+    state.following = cast("CardId", after.card.id)
+    following = state.col.get_card(state.following)
+    shown.next = render(card=following, states=after.states, queued=queued)
+    return shown
+
+
+def render(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
     out = card.render_output(reload=True)
     template = card.template()
     front = references(str(template["qfmt"]))
@@ -326,7 +344,16 @@ def answer(card: int, rating: int) -> Card | None:
         scheduler().build_answer(card=handed, states=states, rating=RATINGS[rating - 1])
     )
     state.undoable = handed.id
-    return upcoming()
+    if state.following is None:
+        return upcoming()
+    # The card that came along is on the page already
+    following = state.col.get_card(state.following)
+    states = state.col._backend.get_scheduling_states(following.id)  # pyright: ignore[reportPrivateUsage]: pylib has no public call for one card's states
+    return show(
+        card=following,
+        states=states,
+        queued=scheduler().get_queued_cards(fetch_limit=2),
+    )
 
 
 def schedule(card: AnkiCard) -> tuple[int, ...]:
@@ -351,7 +378,7 @@ def undo() -> Card | None:
             return upcoming()
         _, card, states = state.current
         return show(
-            card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=1)
+            card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=2)
         )
     _ = state.col.undo()
     restored = cast("CardId", state.undoable)
@@ -364,5 +391,5 @@ def undo() -> Card | None:
     card = state.col.get_card(restored)
     states = state.col._backend.get_scheduling_states(card.id)  # pyright: ignore[reportPrivateUsage]: pylib has no public call for one card's states
     return show(
-        card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=1)
+        card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=2)
     )

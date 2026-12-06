@@ -360,6 +360,23 @@ def test_mixed_new_and_reviews(client: TestClient, ann: App) -> None:
     assert seen == 3
 
 
+def test_next(client: TestClient, ann: App) -> None:
+    # The card that comes along is the one handed out after the answer, even where a
+    # rebuilt queue would put another first
+    mature(app=ann, front="a")
+    mature(app=ann, front="c")
+    card = current(study(client=client, app=ann))
+    fronts = [front(card)]
+    while card.next is not None:
+        assert card.next.next is None
+        following = current(answer(client=client, app=ann, card=card.id))
+        assert following.id == card.next.id
+        card = following
+        fronts.append(front(card))
+    assert sorted(fronts) == ["a", "b", "c"]
+    assert parsed(answer(client=client, app=ann, card=card.id)) is None
+
+
 def test_finish(client: TestClient, ann: App) -> None:
     card = current(study(client=client, app=ann))
     _ = current(answer(client=client, app=ann, card=card.id))
