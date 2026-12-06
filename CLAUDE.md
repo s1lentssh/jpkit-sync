@@ -45,6 +45,6 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 ## Conventions
 
 - Flat modules, no hexagonal layout (user's choice)
-- Never commit or push unless asked, then without attribution
+- Never commit or push unless asked, then without attribution; each commit includes its CLAUDE.md update (here and the handoff in jpkit-core), so a push leaves the trees clean and current
 - Typed signatures, named arguments, early returns, one-word names, failures propagate, comments only for the why (capital first letter, no trailing period), no long dashes
 - Never change lint or type config unasked; ignores are rule-specific with a reason
