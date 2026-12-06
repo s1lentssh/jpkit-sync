@@ -10,6 +10,7 @@ One image, two services:
   - if the server dies by itself the service exits non-zero and Docker restarts it
 - `bridge`: one more sync client per user, keeping a rebuildable copy of each collection (port 8000)
   - `GET /users/{name}/decks` with the user's sync key in `X-Sync-Key`: `[{id, name, level, new, learning, review}]`, 401 for a wrong key
+  - `GET /users/{name}/stats`: today's reviews from the revlog since the day cutoff, `{cards, seconds, again, learn, review, relearn, mature, mature_correct}` (mature: answers with a previous interval of 21 days or more)
   - `GET /users/{name}/decks/{deck}/card`, `POST /users/{name}/cards/{card}/answer {rating}` (1 to 4, 409 when not the current card), `POST /users/{name}/undo`: the next card or null when done, `{id, question, answer, css, body_class, buttons, counts, audio, fields, front, back}`
   - `POST /users/{name}/finish`: sync and close; otherwise a user's collection closes after a minute idle
   - `GET /users/{name}/media/{file}`: a file from the user's media folder

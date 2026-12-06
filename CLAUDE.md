@@ -8,7 +8,7 @@ Self-hosted Anki sync server and a bridge that reads synced decks for jpkit.dev.
 src/jpkit_sync/
   users.py      User / Users pydantic types (the validation), load and save of the cached list (`name:hash` lines, atomic write)
   launcher.py   the `sync` service: FastAPI + its own uvicorn loop owning the sync server child (SIGINT to stop; exits non-zero when the child dies by itself)
-  worker.py     runs inside a user's worker process and holds their open collection: begin/end, decks, study, answer, undo (Anki errors turned into picklable ones by `run`)
+  worker.py     runs inside a user's worker process and holds their open collection: begin/end, decks, stats, study, answer, undo (Anki errors turned into picklable ones by `run`)
   bridge.py     the `bridge` service: one ProcessPoolExecutor(max_workers=1) per user started with their TZ, idle close after `IDLE` s, endpoints, media files
 tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync` (a client sync like the apps), `add`, fixture `server` (real sync server)
 ```
@@ -33,7 +33,14 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 - The launcher stops the server with SIGTERM: SIGINT is as fast but the server's Python wrapper prints a KeyboardInterrupt traceback
 - Starting the server (at launch and on `PUT /users`) waits until it accepts connections on `SYNC_PORT`, so a sync right after the PUT works (it failed with connection refused before)
 - Launcher exits: uvicorn itself exits 3 on a failed start (port taken), a stop signal is re-raised after shutdown (SIGTERM gives -15), so `run()` returns only when the child died (exit 1 with its code in the message)
+- `stats` follows Anki's today stats: from `col.sched.day_cutoff - 86400` (revlog ids in ms), manual (4) and rescheduled (5) rows left out of `cards`, `seconds` and `again`, mature means `lastIvl >= 21`
 - Wrong sync key: `SyncError` with `kind == AUTH` (bridge answers 401); server down: `NetworkError` (500)
+
+## Open items
+
+- Handoff notes for the decks feature (open bug, unverified iPhone checks, accepted risks, push order) live in `~/Work/jpkit-core/CLAUDE.md` under Open items
+- `tests/test_launcher.py::test_real_server` failed once with "Nothing listens on port" and passed on reruns: a timing flake to watch
+- `test_stats` expects 0 seconds of study time, so a very slow machine could fail it
 
 ## Conventions
 

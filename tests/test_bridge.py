@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx2 as httpx
 import pytest
 from anki.collection import Collection
+from anki.consts import CARD_TYPE_REV, QUEUE_TYPE_REV
 
 # Anki ships py.typed, yet its scheduler package reads as untyped to basedpyright
 from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
@@ -20,7 +21,7 @@ from pydantic import TypeAdapter
 
 from jpkit_sync import bridge
 from jpkit_sync.users import User
-from jpkit_sync.worker import Card, Counts, Deck, Field
+from jpkit_sync.worker import Card, Counts, Deck, Field, Stats
 
 
 @dataclass
@@ -106,8 +107,10 @@ def queue(*, app: App, front: str) -> int:
     return found
 
 
-def review(*, app: App, front: str) -> None:
-    """Answers Easy in the app, studying the card's own deck: Anki answers only the
+def review(
+    *, app: App, front: str, rating: CardAnswer.Rating.ValueType = CardAnswer.EASY
+) -> None:
+    """Answers in the app, studying the card's own deck: Anki answers only the
     top of the queue"""
     col = Collection(str(app.path))
     sync(col=col, auth=app.auth)
@@ -118,11 +121,30 @@ def review(*, app: App, front: str) -> None:
     queued = sched.get_queued_cards(fetch_limit=10).cards
     states = next(top.states for top in queued if top.card.id == card.id)
     card.start_timer()
-    _ = sched.answer_card(
-        sched.build_answer(card=card, states=states, rating=CardAnswer.EASY)
-    )
+    _ = sched.answer_card(sched.build_answer(card=card, states=states, rating=rating))
     sync(col=col, auth=app.auth)
     col.close()
+
+
+def mature(*, app: App, front: str) -> None:
+    """Makes the card a review due today with a 30 day interval, as if long studied"""
+    col = Collection(str(app.path))
+    card = col.get_card(col.find_cards(f"front:{front}")[0])
+    card.type, card.queue, card.ivl, card.due = (
+        CARD_TYPE_REV,
+        QUEUE_TYPE_REV,
+        30,
+        col.sched.today,
+    )
+    _ = col.update_card(card)
+    sync(col=col, auth=app.auth)
+    col.close()
+
+
+def stats(*, client: TestClient, user: User) -> Stats:
+    response = client.get("/users/ann/stats", headers=headers(user))
+    assert response.status_code == 200
+    return Stats.model_validate_json(response.text)
 
 
 def test_card(client: TestClient, ann: App) -> None:
@@ -260,6 +282,42 @@ def test_answer_after_idle(
     # Sent one step later, here on finish
     assert client.post("/users/ann/finish").status_code == 204
     assert queue(app=ann, front=front(card)) == 2
+
+
+def test_stats(client: TestClient, ann: App) -> None:
+    mature(app=ann, front="c")
+    # Due reviews come before new cards
+    review(app=ann, front="c", rating=CardAnswer.GOOD)
+    review(app=ann, front="a", rating=CardAnswer.AGAIN)
+    review(app=ann, front="b", rating=CardAnswer.GOOD)
+    # Answered at once, so no whole second
+    assert stats(client=client, user=ann.user) == Stats(
+        cards=3,
+        seconds=0,
+        again=1,
+        learn=2,
+        review=1,
+        relearn=0,
+        mature=1,
+        mature_correct=1,
+    )
+
+
+def test_stats_empty(
+    server: Server, monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    person = user("ann")
+    monkeypatch.setenv("SYNC_URL", server([person]))
+    assert stats(client=client, user=person) == Stats(
+        cards=0,
+        seconds=0,
+        again=0,
+        learn=0,
+        review=0,
+        relearn=0,
+        mature=0,
+        mature_correct=0,
+    )
 
 
 def test_finish(client: TestClient, ann: App) -> None:

@@ -74,6 +74,20 @@ class Card(BaseModel):
     back: list[str]
 
 
+class Stats(BaseModel):
+    """Today's reviews, as Anki's "Studied N cards in N minutes today" line"""
+
+    cards: int
+    seconds: int
+    again: int
+    learn: int
+    review: int
+    relearn: int
+    # Answers on cards whose interval was already 21 days, and the correct ones
+    mature: int
+    mature_correct: int
+
+
 class Refused(Exception):
     """The sync server refused the key"""
 
@@ -187,6 +201,29 @@ def flatten(node: DeckTreeNode) -> list[Deck]:
 def decks() -> list[Deck]:
     _ = sync()
     return flatten(opened().col.sched.deck_due_tree())
+
+
+# Columns in the order of Stats' fields
+# As in Anki, manual (4) and rescheduled (5) rows count in neither cards, time nor again
+TODAY = """
+select coalesce(sum(type not in (4, 5)), 0),
+coalesce(sum(case when type not in (4, 5) then time end), 0) / 1000,
+coalesce(sum(ease = 1 and type not in (4, 5)), 0),
+coalesce(sum(type = 0), 0), coalesce(sum(type = 1), 0), coalesce(sum(type = 2), 0),
+coalesce(sum(lastIvl >= 21), 0), coalesce(sum(lastIvl >= 21 and ease > 1), 0)
+from revlog where id > ?
+"""
+
+
+def stats() -> Stats:
+    _ = sync()
+    col = opened().col
+    assert col.db is not None, "an open session's collection is open"
+    # The day starts at the previous cutoff; revlog ids are milliseconds
+    start = (col.sched.day_cutoff - 86400) * 1000
+    # An aggregate always gives one row
+    row = cast(list[int], col.db.first(TODAY, start))
+    return Stats.model_validate(dict(zip(Stats.model_fields, row, strict=True)))
 
 
 # Template words that are not fields
