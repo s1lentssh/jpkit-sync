@@ -21,7 +21,7 @@ from pydantic import TypeAdapter
 
 from jpkit_sync import bridge
 from jpkit_sync.users import User
-from jpkit_sync.worker import Card, Counts, Deck, Field, Stats
+from jpkit_sync.worker import Card, Counts, Deck, Field, Progress, Stats
 
 
 @dataclass
@@ -318,6 +318,41 @@ def test_stats_empty(
         mature=0,
         mature_correct=0,
     )
+
+
+def test_progress(client: TestClient, ann: App) -> None:
+    mature(app=ann, front="c")
+    review(app=ann, front="a", rating=CardAnswer.AGAIN)
+    col = Collection(str(ann.path))
+    _ = col.sched.suspend_cards(col.find_cards("front:b"))
+    sync(col=col, auth=ann.auth)
+    col.close()
+    response = client.get("/users/ann/progress", headers=headers(ann.user))
+    assert response.status_code == 200
+    found = TypeAdapter(list[Progress]).validate_json(response.text)
+    # A counts its subdeck B's mature card too
+    assert [deck.model_dump(exclude={"id"}) for deck in found] == [
+        {
+            "name": "A",
+            "level": 1,
+            "new": 0,
+            "learning": 1,
+            "relearning": 0,
+            "young": 0,
+            "mature": 1,
+            "suspended": 1,
+        },
+        {
+            "name": "B",
+            "level": 2,
+            "new": 0,
+            "learning": 0,
+            "relearning": 0,
+            "young": 0,
+            "mature": 1,
+            "suspended": 0,
+        },
+    ]
 
 
 def test_extend(client: TestClient, ann: App) -> None:

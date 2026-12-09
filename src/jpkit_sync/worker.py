@@ -25,6 +25,7 @@ from anki.scheduler_pb2 import (
 )
 from anki.sound import SoundOrVideoTag
 from anki.sync import SyncAuth
+from anki.utils import ids2str
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
@@ -94,6 +95,21 @@ class Stats(BaseModel):
     # Answers on cards whose interval was already 21 days, and the correct ones
     mature: int
     mature_correct: int
+
+
+class Progress(BaseModel):
+    """A deck's cards by state, its subdecks included, as Anki's Card Counts graph"""
+
+    id: int
+    name: str
+    level: int
+    new: int
+    learning: int
+    relearning: int
+    # Reviews below a 21 day interval, and the others
+    young: int
+    mature: int
+    suspended: int
 
 
 class Refused(Exception):
@@ -234,6 +250,35 @@ def stats() -> Stats:
     # An aggregate always gives one row
     row = cast(list[int], col.db.first(TODAY, start))
     return Stats.model_validate(dict(zip(Stats.model_fields, row, strict=True)))
+
+
+# Columns in the order of Progress' counts. Buried cards count by their type, and
+# cards in a filtered deck count in their home deck
+STATES = """
+select coalesce(sum(queue != -1 and type = 0), 0),
+coalesce(sum(queue != -1 and type = 1), 0), coalesce(sum(queue != -1 and type = 3), 0),
+coalesce(sum(queue != -1 and type = 2 and ivl < 21), 0),
+coalesce(sum(queue != -1 and type = 2 and ivl >= 21), 0), coalesce(sum(queue = -1), 0)
+from cards where (case when odid then odid else did end) in {}
+"""
+
+
+def progress() -> list[Progress]:
+    _ = sync()
+    col = opened().col
+    assert col.db is not None, "an open session's collection is open"
+    found: list[Progress] = []
+    for deck in flatten(col.sched.deck_due_tree()):
+        ids = col.decks.deck_and_child_ids(DeckId(deck.id))
+        # An aggregate always gives one row
+        row = cast(list[int], col.db.first(STATES.format(ids2str(ids))))
+        counts = dict(zip(list(Progress.model_fields)[3:], row, strict=True))
+        found.append(
+            Progress.model_validate(
+                deck.model_dump(include={"id", "name", "level"}) | counts
+            )
+        )
+    return found
 
 
 # Template words that are not fields
