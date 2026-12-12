@@ -8,7 +8,7 @@ Self-hosted Anki sync server and a bridge that reads synced decks for jpkit.dev.
 src/jpkit_sync/
   users.py      User / Users pydantic types (the validation), load and save of the cached list (`name:hash` lines, atomic write)
   launcher.py   the `sync` service: FastAPI + its own uvicorn loop owning the sync server child (SIGINT to stop; exits non-zero when the child dies by itself)
-  worker.py     runs inside a user's worker process and holds their open collection: begin/end, decks, stats, progress, study, answer, undo (Anki errors turned into picklable ones by `run`)
+  worker.py     runs inside a user's worker process and holds their open collection: begin/end, decks, stats, progress, fields, known, study, answer, undo (Anki errors turned into picklable ones by `run`)
   bridge.py     the `bridge` service: one ProcessPoolExecutor(max_workers=1) per user started with their TZ, idle close after `IDLE` s, endpoints, media files
 tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync` (a client sync like the apps), `add`, fixture `server` (real sync server)
 ```
@@ -36,6 +36,7 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 - Launcher exits: uvicorn itself exits 3 on a failed start (port taken), a stop signal is re-raised after shutdown (SIGTERM gives -15), so `run()` returns only when the child died (exit 1 with its code in the message)
 - `stats` follows Anki's today stats: from `col.sched.day_cutoff - 86400` (revlog ids in ms), manual (4) and rescheduled (5) rows left out of `cards`, `seconds` and `again`, mature means `lastIvl >= 21`
 - `progress` follows Anki's Card Counts graph: per deck of the due tree, its cards and its subdecks' (cards in filtered decks by `odid`, their home deck), suspended first, buried by their type, young below a 21 day interval, mature from 21
+- `fields` lists the field names of the note types a deck tree's cards use; `known` gives a field's raw value on each of its review cards (`type = 2`, suspended left out, home deck by `odid`) with `mature` from a 21 day interval, notes whose type lacks the field skipped. jpkit uses them to mark the kanji a user knows
 - Wrong sync key: `SyncError` with `kind == AUTH` (bridge answers 401); server down: `NetworkError` (500)
 
 ## Open items

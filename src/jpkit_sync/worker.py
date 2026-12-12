@@ -112,6 +112,14 @@ class Progress(BaseModel):
     suspended: int
 
 
+class Known(BaseModel):
+    """A field's value on a card that is past learning"""
+
+    value: str
+    # A 21 day interval or more
+    mature: bool
+
+
 class Refused(Exception):
     """The sync server refused the key"""
 
@@ -278,6 +286,54 @@ def progress() -> list[Progress]:
                 deck.model_dump(include={"id", "name", "level"}) | counts
             )
         )
+    return found
+
+
+def home(deck: int) -> str:
+    """Cards of the deck and its subdecks, those in a filtered deck by their home"""
+    ids = opened().col.decks.deck_and_child_ids(DeckId(deck))
+    return f"(case when odid then odid else did end) in {ids2str(ids)}"
+
+
+def fields(deck: int) -> list[str]:
+    """Field names of the note types the deck's cards use, subdecks included"""
+    _ = sync()
+    col = opened().col
+    assert col.db is not None, "an open session's collection is open"
+    types = cast(
+        list[int],
+        col.db.list(
+            "select distinct mid from notes where id in"
+            + f" (select nid from cards where {home(deck)})"
+        ),
+    )
+    names = [
+        field["name"]
+        for mid in types
+        for field in cast(list[dict[str, str]], col.models.get(mid)["flds"])  # pyright: ignore[reportArgumentType, reportOptionalSubscript]
+    ]
+    return list(dict.fromkeys(names))
+
+
+def known(deck: int, field: str) -> list[Known]:
+    """The field's value on every review card of the deck, subdecks included;
+    suspended cards are left out, as in progress"""
+    _ = sync()
+    col = opened().col
+    assert col.db is not None, "an open session's collection is open"
+    rows = cast(
+        list[tuple[int, str, int]],
+        col.db.all(
+            "select n.mid, n.flds, c.ivl from cards c join notes n on n.id = c.nid"
+            + f" where c.type = 2 and c.queue != -1 and {home(deck)}"
+        ),
+    )
+    found: list[Known] = []
+    for mid, values, ivl in rows:
+        names = col.models.field_names(col.models.get(mid))  # pyright: ignore[reportArgumentType]
+        if field in names:
+            value = values.split("\x1f")[names.index(field)]
+            found.append(Known(value=value, mature=ivl >= 21))
     return found
 
 

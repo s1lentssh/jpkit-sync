@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from jpkit_sync import worker
 from jpkit_sync.users import NAME
-from jpkit_sync.worker import Card, Deck, Progress, Refused, Stale, Stats
+from jpkit_sync.worker import Card, Deck, Known, Progress, Refused, Stale, Stats
 
 # Seconds without a request before a user's worker syncs, closes and exits
 IDLE = 60
@@ -161,6 +161,16 @@ async def stats(name: Name, key: Key) -> Stats:
 @app.get("/users/{name}/progress")
 async def progress(name: Name, key: Key) -> list[Progress]:
     return await call(name=name, key=key, call=worker.progress)
+
+
+@app.get("/users/{name}/decks/{deck}/fields")
+async def fields(name: Name, deck: int, key: Key) -> list[str]:
+    return await call(name=name, key=key, call=worker.fields, deck=deck)
+
+
+@app.get("/users/{name}/decks/{deck}/known")
+async def known(name: Name, deck: int, field: str, key: Key) -> list[Known]:
+    return await call(name=name, key=key, call=worker.known, deck=deck, field=field)
 
 
 @app.get("/users/{name}/decks/{deck}/card")

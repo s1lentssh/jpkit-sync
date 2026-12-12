@@ -21,7 +21,7 @@ from pydantic import TypeAdapter
 
 from jpkit_sync import bridge
 from jpkit_sync.users import User
-from jpkit_sync.worker import Card, Counts, Deck, Field, Progress, Stats
+from jpkit_sync.worker import Card, Counts, Deck, Field, Known, Progress, Stats
 
 
 @dataclass
@@ -353,6 +353,36 @@ def test_progress(client: TestClient, ann: App) -> None:
             "suspended": 0,
         },
     ]
+
+
+def test_known(client: TestClient, ann: App) -> None:
+    mature(app=ann, front="c")
+    review(app=ann, front="a")
+    decks = client.get("/users/ann/decks", headers=headers(ann.user))
+    deck = next(
+        deck.id
+        for deck in TypeAdapter(list[Deck]).validate_json(decks.text)
+        if deck.name == "A"
+    )
+    fields = client.get(f"/users/ann/decks/{deck}/fields", headers=headers(ann.user))
+    assert fields.json() == ["Front", "Back"]
+    response = client.get(
+        f"/users/ann/decks/{deck}/known",
+        params={"field": "Front"},
+        headers=headers(ann.user),
+    )
+    found = TypeAdapter(list[Known]).validate_json(response.text)
+    # The new card b is left out, the subdeck's c counts
+    assert sorted(found, key=lambda known: known.value) == [
+        Known(value="a", mature=False),
+        Known(value="c", mature=True),
+    ]
+    other = client.get(
+        f"/users/ann/decks/{deck}/known",
+        params={"field": "Kanji"},
+        headers=headers(ann.user),
+    )
+    assert other.json() == []
 
 
 def test_extend(client: TestClient, ann: App) -> None:

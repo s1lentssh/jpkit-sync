@@ -12,6 +12,8 @@ One image, two services:
   - `GET /users/{name}/decks` with the user's sync key in `X-Sync-Key`: `[{id, name, level, new, learning, review}]`, 401 for a wrong key
   - `GET /users/{name}/stats`: today's reviews from the revlog since the day cutoff, `{cards, seconds, again, learn, review, relearn, mature, mature_correct}` (mature: answers with a previous interval of 21 days or more)
   - `GET /users/{name}/progress`: every deck's cards by state, subdecks included, `[{id, name, level, new, learning, relearning, young, mature, suspended}]` (young: review interval under 21 days)
+  - `GET /users/{name}/decks/{deck}/fields`: field names of the note types the deck's cards use, subdecks included
+  - `GET /users/{name}/decks/{deck}/known?field=`: that field's value on every review card of the deck tree, `[{value, mature}]` (suspended left out, mature from a 21 day interval)
   - `GET /users/{name}/decks/{deck}/card`, `POST /users/{name}/cards/{card}/answer {rating}` (1 to 4, 409 when not the current card), `POST /users/{name}/undo`: the next card or null when done, `{id, question, answer, css, body_class, buttons, counts, audio, fields, front, back}`
   - `POST /users/{name}/decks/{deck}/extend {new}`: raise the deck's new card limit for today (Anki's custom study), then the next card
   - `POST /users/{name}/finish`: sync and close; otherwise a user's collection closes after a minute idle
