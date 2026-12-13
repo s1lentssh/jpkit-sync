@@ -30,6 +30,7 @@ from jpkit_sync.worker import (
     Progress,
     Replayed,
     Stats,
+    Stored,
     Today,
 )
 
@@ -534,20 +535,36 @@ def test_health(client: TestClient) -> None:
     assert client.get("/health").status_code == 200
 
 
-def today(*, client: TestClient, app: App) -> Today:
+def today(
+    *, client: TestClient, app: App, stamp: str | None = None, usn: int = 0
+) -> Today | None:
     number = deck(client=client, app=app)
-    response = client.get(f"/users/ann/decks/{number}/today", headers=headers(app.user))
+    response = client.post(
+        f"/users/ann/decks/{number}/today",
+        json={"stamp": stamp, "usn": usn},
+        headers=headers(app.user),
+    )
     assert response.status_code == 200
-    return Today.model_validate_json(response.text)
+    return TypeAdapter(Today | None).validate_json(response.text)
+
+
+def full(*, client: TestClient, app: App) -> Today:
+    found = today(client=client, app=app)
+    assert found is not None
+    return found
 
 
 def test_today(client: TestClient, ann: App) -> None:
-    found = today(client=client, app=ann)
+    found = full(client=client, app=ann)
     fronts = {card.id: card.fields[0].value for card in found.cards}
     assert [fronts[id] for id in found.order] == ["a", "b", "c"]
     assert [card.schedule.queue for card in found.cards] == [0, 0, 0]
     assert found.presets[0].learn == [1.0, 10.0]
     assert found.presets[0].retention == 0.9
+    sub = next(card.preset for card in found.cards if card.fields[0].value == "c")
+    branches = {branch.id: branch.decks for branch in found.branches}
+    assert branches[sub] == [sub]
+    assert sorted(branches[found.presets[0].id]) == sorted([found.presets[0].id, sub])
     assert found.cutoff - found.day > 0
 
 
@@ -560,7 +577,7 @@ def test_today_ahead(client: TestClient, ann: App) -> None:
     _ = col.update_card(card)
     sync(col=col, auth=ann.auth)
     col.close()
-    found = today(client=client, app=ann)
+    found = full(client=client, app=ann)
     assert [
         card.fields[0].value for card in found.cards if card.schedule.queue == 2
     ] == ["a"]
@@ -578,7 +595,7 @@ def replay(*, client: TestClient, app: App, answers: list[dict[str, int]]) -> Re
 
 
 def test_replay(client: TestClient, ann: App) -> None:
-    found = today(client=client, app=ann)
+    found = full(client=client, app=ann)
     first, second = found.order[:2]
     given = [
         {"card": first, "rating": 4, "reps": 0, "at": 1, "taken": 5000},
@@ -606,8 +623,34 @@ def test_today_deck_retention(client: TestClient, ann: App) -> None:
     col.decks.save(own)
     sync(col=col, auth=ann.auth)
     col.close()
-    found = today(client=client, app=ann)
+    found = full(client=client, app=ann)
     sub = next(card.preset for card in found.cards if card.fields[0].value == "c")
     presets = {preset.id: preset for preset in found.presets}
     assert (presets[sub].retention, presets[sub].new) == (0.8, 5)
     assert found.presets[0].retention == 0.9
+
+
+def test_today_unchanged(client: TestClient, ann: App) -> None:
+    first = full(client=client, app=ann)
+    assert today(client=client, app=ann, stamp=first.stamp, usn=first.usn) is None
+
+
+def test_today_changes_only(client: TestClient, ann: App) -> None:
+    """Another device's review comes back alone; the rest stays with the page"""
+    first = full(client=client, app=ann)
+    review(app=ann, front="a", rating=CardAnswer.AGAIN)
+    found = today(client=client, app=ann, stamp=first.stamp, usn=first.usn)
+    assert found is not None
+    assert [card.fields[0].value for card in found.cards] == ["a"]
+    assert found.cards[0].schedule.queue == 1
+    assert set(found.ids) == set(first.ids)
+
+
+def test_cards(client: TestClient, ann: App) -> None:
+    first = full(client=client, app=ann)
+    response = client.post(
+        "/users/ann/cards", json=[*first.ids, 1], headers=headers(ann.user)
+    )
+    assert response.status_code == 200
+    found = TypeAdapter(list[Stored]).validate_json(response.text)
+    assert [card.id for card in found] == sorted(first.ids)

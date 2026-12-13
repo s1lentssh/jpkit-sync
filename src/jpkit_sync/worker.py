@@ -554,10 +554,21 @@ class Stored(Face):
     preset: int
 
 
+class Branch(BaseModel):
+    """A deck in the studied tree with its subdecks, itself included"""
+
+    id: int
+    decks: list[int]
+
+
 class Today(BaseModel):
     """A deck's cards for today and the next two days, studied in the page without
-    the server: today's in Anki's own order, the rest as the page orders them"""
+    the server: today's in Anki's own order, the rest as the page orders them. Only
+    cards changed since the page's last copy come rendered; `ids` lists them all"""
 
+    # What the copy was taken from, and the highest update sequence number in it
+    stamp: str
+    usn: int
     day: int
     # The next day's start, epoch seconds
     cutoff: int
@@ -565,7 +576,11 @@ class Today(BaseModel):
     ahead: int
     order: list[int]
     presets: list[Preset]
+    # The window's cards in their order, and the changed ones rendered
+    ids: list[int]
     cards: list[Stored]
+    # Every deck of the tree, so a subdeck is studied from these cards
+    branches: list[Branch]
 
 
 # Days ahead the page studies without the server, today included
@@ -618,11 +633,52 @@ def preset(col: Collection, deck: int) -> Preset:
     )
 
 
-def today(deck: int) -> Today:
+# Update sequence numbers rise with every sync and stay -1 on changes not synced yet,
+# so unlike modification times they also catch another device's older change synced
+# late; a count catches deletions. Decks and presets hold the daily counts and limits
+STAMP = """
+select max(c.usn), sum(c.usn = -1), count(), max(n.usn), sum(n.usn = -1),
+(select max(usn) from notetypes), (select max(usn) from decks),
+(select max(usn) from deck_config)
+from cards c join notes n on n.id = c.nid where {}
+"""
+
+# Cards whose own row, note or note type changed after `usn`
+# shortcut: a renamed deck does not render its cards again ({{Deck}} keeps the old name)
+CHANGED = """
+select c.id from cards c join notes n on n.id = c.nid where c.id in {} and
+(c.usn > ? or c.usn = -1 or n.usn > ? or n.usn = -1
+or n.mid in (select id from notetypes where usn > ? or usn = -1))
+"""
+
+
+def stamp_of(deck: int) -> tuple[str, int]:
+    """What changes whenever the deck's kept days would: a fingerprint, and the
+    highest update sequence number of its cards, notes and note types"""
+    col = opened().col
+    assert col.db is not None, "an open session's collection is open"
+    row = cast(list[int | None], col.db.first(STAMP.format(home(deck))))
+    usn = max(value or 0 for value in [row[0], row[3], row[5]])
+    return ":".join(str(value) for value in [scheduler().today, *row]), usn
+
+
+def stored(card: AnkiCard) -> Stored:
+    return Stored.model_validate(
+        face(card).model_dump()
+        | {"schedule": scheduling(card), "preset": card.current_deck_id()}
+    )
+
+
+def today(deck: int, stamp: str | None, usn: int) -> Today | None:
+    """The deck's kept days, or None when nothing changed since the page's copy;
+    a page without a copy sends no stamp and gets every card"""
     _ = sync()
     state = opened()
     col = state.col
     assert col.db is not None, "an open session's collection is open"
+    found, top = stamp_of(deck)
+    if found == stamp:
+        return None
     _ = col.decks.set_current(DeckId(deck))
     state.current = None
     sched = scheduler()
@@ -646,31 +702,48 @@ def today(deck: int) -> Today:
             limits.new * (DAYS - 1),
         ),
     )
-    cards = [
-        col.get_card(cast("CardId", id)) for id in dict.fromkeys(order + later + new)
-    ]
+    ids = list(dict.fromkeys(order + later + new))
+    changed = (
+        ids
+        if stamp is None
+        else cast(list[int], col.db.list(CHANGED.format(ids2str(ids)), usn, usn, usn))
+    )
+    decks = cast(
+        list[int],
+        col.db.list(
+            "select distinct case when odid then odid else did end from cards"
+            + f" where id in {ids2str(ids)}"
+        ),
+    )
     # The studied deck's first, its limits apply
     presets = {deck: limits} | {
-        found: preset(col=col, deck=found)
-        for found in {card.current_deck_id() for card in cards} - {deck}
+        other: preset(col=col, deck=other) for other in set(decks) - {deck}
     }
     return Today(
+        stamp=found,
+        usn=top,
         day=sched.today,
         cutoff=sched.day_cutoff,
         ahead=cast(int, col.get_config("collapseTime")),
         order=order,
         presets=list(presets.values()),
-        cards=[
-            Stored.model_validate(
-                face(card).model_dump()
-                | {
-                    "schedule": scheduling(card),
-                    "preset": card.current_deck_id(),
-                }
-            )
-            for card in cards
+        branches=[
+            Branch(id=other, decks=list(col.decks.deck_and_child_ids(DeckId(other))))
+            for other in col.decks.deck_and_child_ids(DeckId(deck))
         ],
+        ids=ids,
+        cards=[stored(col.get_card(cast("CardId", id))) for id in changed],
     )
+
+
+def cards(ids: list[int]) -> list[Stored]:
+    """Cards the page's copy lacks, rendered; deleted ones are left out"""
+    col = opened().col
+    assert col.db is not None, "an open session's collection is open"
+    found = cast(
+        list[int], col.db.list(f"select id from cards where id in {ids2str(ids)}")
+    )
+    return [stored(col.get_card(cast("CardId", id))) for id in found]
 
 
 class Answer(BaseModel):

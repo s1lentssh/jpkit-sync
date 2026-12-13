@@ -27,6 +27,7 @@ from jpkit_sync.worker import (
     Replayed,
     Stale,
     Stats,
+    Stored,
     Today,
 )
 
@@ -211,10 +212,22 @@ async def answer(
     return await call(name=name, key=key, call=worker.answer, card=card, rating=rating)
 
 
-@app.get("/users/{name}/decks/{deck}/today")
-async def today(name: Name, deck: int, key: Key) -> Today:
-    studied[name] = deck
-    return await call(name=name, key=key, call=worker.today, deck=deck)
+@app.post("/users/{name}/decks/{deck}/today")
+async def today(
+    name: Name,
+    deck: int,
+    stamp: Annotated[str | None, Body()],
+    usn: Annotated[int, Body()],
+    key: Key,
+) -> Today | None:
+    return await call(
+        name=name, key=key, call=worker.today, deck=deck, stamp=stamp, usn=usn
+    )
+
+
+@app.post("/users/{name}/cards")
+async def cards(name: Name, ids: list[int], key: Key) -> list[Stored]:
+    return await call(name=name, key=key, call=worker.cards, ids=ids)
 
 
 @app.post("/users/{name}/answers")
