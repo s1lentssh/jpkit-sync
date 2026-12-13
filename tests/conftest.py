@@ -93,6 +93,16 @@ def upload(*, path: Path, user: User, url: str, deck: str, fronts: list[str]) ->
     col.close()
 
 
+def closed(name: str) -> None:
+    """Waits until the user's worker synced and closed, as it does when idle; tests
+    that call this set `bridge.IDLE` low first"""
+    for _ in range(200):
+        if name not in bridge.sessions:
+            return
+        time.sleep(0.05)
+    raise TimeoutError(f"{name}'s worker never closed")
+
+
 Server = Callable[[list[User]], str]
 
 
@@ -140,5 +150,4 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
             _ = session.expiry.cancel()
         session.pool.shutdown()
     bridge.sessions.clear()
-    bridge.studied.clear()
     bridge.locks.clear()

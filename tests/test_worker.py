@@ -11,6 +11,7 @@ from anki.sync import SyncAuth
 from conftest import (
     Server,
     add,
+    closed,
     headers,
     key,
     overwrite,
@@ -133,12 +134,13 @@ def test_normal_sync(
 def test_lost_copy(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:
+    monkeypatch.setattr(bridge, "IDLE", 1)
     ann = user("ann")
     url = server([ann])
     monkeypatch.setenv("SYNC_URL", url)
     upload(path=tmp_path / "client.anki2", user=ann, url=url, deck="A", fronts=["a"])
     first = listed(client=client, user=ann)
-    assert client.post("/users/ann/finish").status_code == 204
+    closed("ann")
     shutil.rmtree(tmp_path / "bridge" / "ann")
     assert listed(client=client, user=ann) == first
 
@@ -146,12 +148,13 @@ def test_lost_copy(
 def test_wiped_server(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:
+    monkeypatch.setattr(bridge, "IDLE", 1)
     ann = user("ann")
     url = server([ann])
     monkeypatch.setenv("SYNC_URL", url)
     upload(path=tmp_path / "client.anki2", user=ann, url=url, deck="A", fronts=["a"])
     assert counts(listed(client=client, user=ann)) == {"A": (1, 0, 0)}
-    assert client.post("/users/ann/finish").status_code == 204
+    closed("ann")
     shutil.rmtree(tmp_path / "server")
     # A new server on the same folder, the old one keeps serving the deleted one
     monkeypatch.setenv("SYNC_URL", server([ann]))
@@ -234,6 +237,7 @@ def test_timezone(
 def test_zone_restart(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, client: TestClient
 ) -> None:
+    monkeypatch.setattr(bridge, "IDLE", 1)
     ann = user("ann")
     url = server([ann])
     monkeypatch.setenv("SYNC_URL", url)
@@ -252,6 +256,6 @@ def test_zone_restart(
     # A normal sync would store this test machine's offset instead
     overwrite(col=col, auth=auth)
     col.close()
-    assert client.post("/users/ann/finish").status_code == 204
+    closed("ann")
     _ = listed(client=client, user=ann)
     assert offset("ann") == -5 * 3600

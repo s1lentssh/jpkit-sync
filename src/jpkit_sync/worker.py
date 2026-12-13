@@ -20,13 +20,12 @@ from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStub
 from anki.scheduler_pb2 import (
     CardAnswer,
     CustomStudyRequest,
-    QueuedCards,
-    SchedulingStates,
 )
 from anki.sound import SoundOrVideoTag
 from anki.sync import SyncAuth
 from anki.utils import ids2str
 from pydantic import BaseModel
+from pydantic import Field as Bounds
 
 if TYPE_CHECKING:
     # Imported before anki.collection at run time, anki.cards fails on a circular import
@@ -41,17 +40,6 @@ class Deck(BaseModel):
     new: int
     learning: int
     review: int
-
-
-class Counts(BaseModel):
-    new: int
-    learning: int
-    review: int
-
-
-class Button(BaseModel):
-    rating: int
-    label: str
 
 
 class Audio(BaseModel):
@@ -78,14 +66,6 @@ class Face(BaseModel):
     # Field names the card's front shows, and the other ones its back shows
     front: list[str]
     back: list[str]
-
-
-class Card(Face):
-    buttons: list[Button]
-    counts: Counts
-    # The card queued after this one, preloaded by the page and handed out after the
-    # answer, whatever Anki's queue puts first by then
-    next: Card | None = None
 
 
 class Stats(BaseModel):
@@ -129,10 +109,6 @@ class Refused(Exception):
     """The sync server refused the key"""
 
 
-class Stale(Exception):
-    """The answered card is not the one handed out last"""
-
-
 RATINGS = [CardAnswer.AGAIN, CardAnswer.HARD, CardAnswer.GOOD, CardAnswer.EASY]
 
 
@@ -140,13 +116,6 @@ RATINGS = [CardAnswer.AGAIN, CardAnswer.HARD, CardAnswer.GOOD, CardAnswer.EASY]
 class Session:
     col: Collection
     auth: SyncAuth
-    # The card handed out last, with its deck and states, so an answer can be checked
-    # against it
-    current: tuple[DeckId, AnkiCard, SchedulingStates] | None = None
-    # The card that came along with it, handed out after its answer
-    following: CardId | None = None
-    # Whether the latest answer is still unsent, and so can be undone
-    undoable: int | None = None
 
 
 session: Session | None = None
@@ -184,8 +153,6 @@ def sync() -> bool:
     """Syncs, returning whether the collection was replaced by a full download"""
     state = opened()
     out = state.col.sync_collection(auth=state.auth, sync_media=False)
-    # Anki clears its undo history on every sync
-    state.undoable = None
     # The server wins: any full sync is a download, even an upload to a wiped server
     if out.required in (out.NO_CHANGES, out.NORMAL_SYNC):
         return False
@@ -358,34 +325,6 @@ def files(tags: list[object]) -> list[str]:
     return [tag.filename for tag in tags if isinstance(tag, SoundOrVideoTag)]
 
 
-def upcoming() -> Card | None:
-    state = opened()
-    queued = scheduler().get_queued_cards(fetch_limit=2)
-    if not queued.cards:
-        state.current = None
-        return None
-    top = queued.cards[0]
-    card = state.col.get_card(cast("CardId", top.card.id))
-    return show(card=card, states=top.states, queued=queued)
-
-
-def show(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
-    """Hands a card out: it becomes the one an answer must be for, and the card
-    queued after it comes along"""
-    state = opened()
-    card.start_timer()
-    state.current = (state.col.decks.get_current_id(), card, states)
-    after = next((top for top in queued.cards if top.card.id != card.id), None)
-    shown = render(card=card, states=states, queued=queued)
-    if after is None:
-        state.following = None
-        return shown
-    state.following = cast("CardId", after.card.id)
-    following = state.col.get_card(state.following)
-    shown.next = render(card=following, states=after.states, queued=queued)
-    return shown
-
-
 def face(card: AnkiCard) -> Face:
     out = card.render_output(reload=True)
     template = card.template()
@@ -406,105 +345,10 @@ def face(card: AnkiCard) -> Face:
     )
 
 
-def render(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
-    labels = scheduler().describe_next_states(states)
-    buttons = [
-        Button(rating=rating, label=label)
-        for rating, label in enumerate(labels, start=1)
-    ]
-    counts = Counts(
-        new=queued.new_count,
-        learning=queued.learning_count,
-        review=queued.review_count,
-    )
-    return Card.model_validate(
-        face(card).model_dump() | {"buttons": buttons, "counts": counts}
-    )
-
-
-def study(deck: int) -> Card | None:
-    _ = opened().col.decks.set_current(DeckId(deck))
-    return upcoming()
-
-
-def extend(deck: int, new: int) -> Card | None:
-    """Raises a deck's new card limit for today, Anki's custom study, and goes on"""
+def extend(deck: int, new: int) -> None:
+    """Raises a deck's new card limit for today, Anki's custom study"""
     request = CustomStudyRequest(deck_id=deck, new_limit_delta=new)
     _ = scheduler().custom_study(request)
-    return study(deck=deck)
-
-
-def answer(card: int, rating: int) -> Card | None:
-    state = opened()
-    if state.current is None or state.current[1].id != card:
-        raise Stale()
-    deck, handed, states = state.current
-    # Sends the previous answer first, so only this one stays unsent: few answers
-    # are lost if an app forces a full sync, and this one can still be undone
-    if sync():
-        state.current = None
-        raise Stale()
-    # The sync may bring another app's current deck
-    _ = state.col.decks.set_current(deck)
-    # An app may have reviewed this very card meanwhile. The card itself is checked,
-    # not its place in Anki's queue: the sync empties the queue, and a rebuild orders
-    # cards differently when new and review cards mix
-    if schedule(state.col.get_card(handed.id)) != schedule(handed):
-        state.current = None
-        raise Stale()
-    _ = scheduler().answer_card(
-        scheduler().build_answer(card=handed, states=states, rating=RATINGS[rating - 1])
-    )
-    state.undoable = handed.id
-    if state.following is None:
-        return upcoming()
-    # The card that came along is on the page already
-    following = state.col.get_card(state.following)
-    states = state.col._backend.get_scheduling_states(following.id)  # pyright: ignore[reportPrivateUsage]: pylib has no public call for one card's states
-    return show(
-        card=following,
-        states=states,
-        queued=scheduler().get_queued_cards(fetch_limit=2),
-    )
-
-
-def schedule(card: AnkiCard) -> tuple[int, ...]:
-    """What a review changes, to the second or not"""
-    return (
-        card.reps,
-        card.lapses,
-        card.type,
-        card.queue,
-        card.due,
-        card.ivl,
-        card.left,
-    )
-
-
-def undo() -> Card | None:
-    state = opened()
-    # Only the latest answer, never other steps Anki can undo, like choosing the deck
-    if state.undoable is None:
-        # Nothing to take back: the card on screen stays
-        if state.current is None:
-            return upcoming()
-        _, card, states = state.current
-        return show(
-            card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=2)
-        )
-    _ = state.col.undo()
-    restored = cast("CardId", state.undoable)
-    state.undoable = None
-    # The answer was taken from an empty queue, so Anki's queue misses the undo and its
-    # counts go stale; an operation on today's limits, here adding none, rebuilds it
-    deck = state.col.decks.get_current_id()
-    _ = scheduler().custom_study(CustomStudyRequest(deck_id=deck, new_limit_delta=0))
-    # A rebuilt queue need not put the restored card first, so it is handed out itself
-    card = state.col.get_card(restored)
-    states = state.col._backend.get_scheduling_states(card.id)  # pyright: ignore[reportPrivateUsage]: pylib has no public call for one card's states
-    return show(
-        card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=2)
-    )
 
 
 class Memory(BaseModel):
@@ -680,7 +524,6 @@ def today(deck: int, stamp: str | None, usn: int) -> Today | None:
     if found == stamp:
         return None
     _ = col.decks.set_current(DeckId(deck))
-    state.current = None
     sched = scheduler()
     order = [top.card.id for top in sched.get_queued_cards(fetch_limit=9999).cards]
     limits = preset(col=col, deck=deck)
@@ -748,7 +591,7 @@ def cards(ids: list[int]) -> list[Stored]:
 
 class Answer(BaseModel):
     card: int
-    rating: int
+    rating: int = Bounds(ge=1, le=4)
     # The card's reps when it was answered, so an answer to a card reviewed elsewhere
     # since is left out
     reps: int
@@ -787,6 +630,5 @@ def replay(answers: list[Answer]) -> Replayed:
         found.milliseconds_taken = given.taken
         _ = sched.answer_card(found)
         done += 1
-    state.current = None
     _ = sync()
     return Replayed(done=done, stale=len(answers) - done)

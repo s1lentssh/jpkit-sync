@@ -19,13 +19,11 @@ from jpkit_sync import worker
 from jpkit_sync.users import NAME
 from jpkit_sync.worker import (
     Answer,
-    Card,
     Deck,
     Known,
     Progress,
     Refused,
     Replayed,
-    Stale,
     Stats,
     Stored,
     Today,
@@ -44,9 +42,6 @@ class Session:
 
 
 sessions: dict[str, Session] = {}
-# The deck each user studies, kept across workers: a fresh one hands out its top card
-# again, so an answer after a long look at a card (its worker closed) still finds it
-studied: dict[str, int] = {}
 locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
@@ -129,8 +124,6 @@ async def call[T](name: str, key: str, call: Callable[..., T], **kwargs: object)
         if session is None:
             session = sessions[name] = await begin(name=name, key=key)
             session.expiry = asyncio.create_task(expire(name=name, session=session))
-            if name in studied:
-                _ = await submit(session.pool, worker.study, deck=studied[name])
         if session.key != key:
             raise Refused()
         session.used = monotonic()
@@ -153,11 +146,6 @@ Key = Annotated[str, Header(alias="x-sync-key")]
 @app.exception_handler(Refused)
 async def refused(_request: Request, _error: Exception) -> JSONResponse:
     return JSONResponse(status_code=401, content={"detail": "Wrong sync key"})
-
-
-@app.exception_handler(Stale)
-async def stale(_request: Request, _error: Exception) -> JSONResponse:
-    return JSONResponse(status_code=409, content={"detail": "Not the current card"})
 
 
 @app.get("/users/{name}/decks")
@@ -185,31 +173,14 @@ async def known(name: Name, deck: int, field: str, key: Key) -> list[Known]:
     return await call(name=name, key=key, call=worker.known, deck=deck, field=field)
 
 
-@app.get("/users/{name}/decks/{deck}/card")
-async def study(name: Name, deck: int, key: Key) -> Card | None:
-    studied[name] = deck
-    return await call(name=name, key=key, call=worker.study, deck=deck)
-
-
-@app.post("/users/{name}/decks/{deck}/extend")
+@app.post("/users/{name}/decks/{deck}/extend", status_code=204)
 async def extend(
     name: Name,
     deck: int,
     new: Annotated[int, Body(embed=True, ge=1, le=999)],
     key: Key,
-) -> Card | None:
-    studied[name] = deck
-    return await call(name=name, key=key, call=worker.extend, deck=deck, new=new)
-
-
-@app.post("/users/{name}/cards/{card}/answer")
-async def answer(
-    name: Name,
-    card: int,
-    rating: Annotated[int, Body(embed=True, ge=1, le=4)],
-    key: Key,
-) -> Card | None:
-    return await call(name=name, key=key, call=worker.answer, card=card, rating=rating)
+) -> None:
+    await call(name=name, key=key, call=worker.extend, deck=deck, new=new)
 
 
 @app.post("/users/{name}/decks/{deck}/today")
@@ -233,25 +204,6 @@ async def cards(name: Name, ids: list[int], key: Key) -> list[Stored]:
 @app.post("/users/{name}/answers")
 async def answers(name: Name, given: list[Answer], key: Key) -> Replayed:
     return await call(name=name, key=key, call=worker.replay, answers=given)
-
-
-@app.post("/users/{name}/undo")
-async def undo(name: Name, key: Key) -> Card | None:
-    return await call(name=name, key=key, call=worker.undo)
-
-
-@app.post("/users/{name}/finish", status_code=204)
-async def finish(name: Name) -> None:
-    async with locks[name]:
-        session = sessions.pop(name, None)
-        if session is None:
-            return
-        assert session.expiry is not None
-        _ = session.expiry.cancel()
-        try:
-            await submit(session.pool, worker.end, upload=True)
-        finally:
-            session.pool.shutdown()
 
 
 @app.get("/users/{name}/media/{file}")
