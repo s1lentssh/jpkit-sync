@@ -17,7 +17,18 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from jpkit_sync import worker
 from jpkit_sync.users import NAME
-from jpkit_sync.worker import Card, Deck, Known, Progress, Refused, Stale, Stats
+from jpkit_sync.worker import (
+    Answer,
+    Card,
+    Deck,
+    Known,
+    Progress,
+    Refused,
+    Replayed,
+    Stale,
+    Stats,
+    Today,
+)
 
 # Seconds without a request before a user's worker syncs, closes and exits
 IDLE = 60
@@ -198,6 +209,17 @@ async def answer(
     key: Key,
 ) -> Card | None:
     return await call(name=name, key=key, call=worker.answer, card=card, rating=rating)
+
+
+@app.get("/users/{name}/decks/{deck}/today")
+async def today(name: Name, deck: int, key: Key) -> Today:
+    studied[name] = deck
+    return await call(name=name, key=key, call=worker.today, deck=deck)
+
+
+@app.post("/users/{name}/answers")
+async def answers(name: Name, given: list[Answer], key: Key) -> Replayed:
+    return await call(name=name, key=key, call=worker.replay, answers=given)
 
 
 @app.post("/users/{name}/undo")

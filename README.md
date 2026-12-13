@@ -16,6 +16,8 @@ One image, two services:
   - `GET /users/{name}/decks/{deck}/known?field=`: that field's value on every review card of the deck tree, `[{value, mature}]` (suspended left out, mature from a 21 day interval)
   - `GET /users/{name}/decks/{deck}/card`, `POST /users/{name}/cards/{card}/answer {rating}` (1 to 4, 409 when not the current card), `POST /users/{name}/undo`: the next card or null when done, `{id, question, answer, css, body_class, buttons, counts, audio, fields, front, back}`
   - `POST /users/{name}/decks/{deck}/extend {new}`: raise the deck's new card limit for today (Anki's custom study), then the next card
+  - `GET /users/{name}/decks/{deck}/today`: the deck's cards for today and the next two days, for studying without the server: `{day, cutoff, ahead, order, presets, cards}`, today's card ids in Anki's queue order, each card rendered with its scheduling state (`schedule`) and preset id; presets, one per deck by deck id, hold steps, desired retention, maximum interval, FSRS parameters, leech threshold and daily limits (the deck's own retention and limits over its preset's), the studied deck's first
+  - `POST /users/{name}/answers [{card, rating, reps, at, taken}]`: answers given elsewhere, replayed in order through Anki's scheduler at their times (`at`, `taken` in milliseconds), then synced; a card whose reps moved on (reviewed elsewhere) or that is gone is skipped: `{done, stale}`
   - `POST /users/{name}/finish`: sync and close; otherwise a user's collection closes after a minute idle
   - `GET /users/{name}/media/{file}`: a file from the user's media folder
   - `GET /health`

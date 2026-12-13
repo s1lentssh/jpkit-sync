@@ -21,7 +21,17 @@ from pydantic import TypeAdapter
 
 from jpkit_sync import bridge
 from jpkit_sync.users import User
-from jpkit_sync.worker import Card, Counts, Deck, Field, Known, Progress, Stats
+from jpkit_sync.worker import (
+    Card,
+    Counts,
+    Deck,
+    Field,
+    Known,
+    Progress,
+    Replayed,
+    Stats,
+    Today,
+)
 
 
 @dataclass
@@ -522,3 +532,82 @@ def test_bad_name(client: TestClient, name: str) -> None:
 
 def test_health(client: TestClient) -> None:
     assert client.get("/health").status_code == 200
+
+
+def today(*, client: TestClient, app: App) -> Today:
+    number = deck(client=client, app=app)
+    response = client.get(f"/users/ann/decks/{number}/today", headers=headers(app.user))
+    assert response.status_code == 200
+    return Today.model_validate_json(response.text)
+
+
+def test_today(client: TestClient, ann: App) -> None:
+    found = today(client=client, app=ann)
+    fronts = {card.id: card.fields[0].value for card in found.cards}
+    assert [fronts[id] for id in found.order] == ["a", "b", "c"]
+    assert [card.schedule.queue for card in found.cards] == [0, 0, 0]
+    assert found.presets[0].learn == [1.0, 10.0]
+    assert found.presets[0].retention == 0.9
+    assert found.cutoff - found.day > 0
+
+
+def test_today_ahead(client: TestClient, ann: App) -> None:
+    """A review due tomorrow comes along, one due later does not"""
+    mature(app=ann, front="a")
+    col = Collection(str(ann.path))
+    card = col.get_card(col.find_cards("front:a")[0])
+    card.due = col.sched.today + 1
+    _ = col.update_card(card)
+    sync(col=col, auth=ann.auth)
+    col.close()
+    found = today(client=client, app=ann)
+    assert [
+        card.fields[0].value for card in found.cards if card.schedule.queue == 2
+    ] == ["a"]
+    assert "a" not in [
+        card.fields[0].value for card in found.cards if card.id in found.order
+    ]
+
+
+def replay(*, client: TestClient, app: App, answers: list[dict[str, int]]) -> Replayed:
+    response = client.post(
+        "/users/ann/answers", json=answers, headers=headers(app.user)
+    )
+    assert response.status_code == 200
+    return Replayed.model_validate_json(response.text)
+
+
+def test_replay(client: TestClient, ann: App) -> None:
+    found = today(client=client, app=ann)
+    first, second = found.order[:2]
+    given = [
+        {"card": first, "rating": 4, "reps": 0, "at": 1, "taken": 5000},
+        {"card": second, "rating": 4, "reps": 0, "at": 2, "taken": 5000},
+    ]
+    assert replay(client=client, app=ann, answers=given) == Replayed(done=2, stale=0)
+    # Synced already: the app sees both reviews
+    assert queue(app=ann, front="a") == 2
+    assert queue(app=ann, front="b") == 2
+    # The same answers again are stale, the cards' reps moved on
+    assert replay(client=client, app=ann, answers=given) == Replayed(done=0, stale=2)
+
+
+def test_replay_missing(client: TestClient, ann: App) -> None:
+    given = [{"card": 1, "rating": 3, "reps": 0, "at": 1, "taken": 1}]
+    assert replay(client=client, app=ann, answers=given) == Replayed(done=0, stale=1)
+
+
+def test_today_deck_retention(client: TestClient, ann: App) -> None:
+    """A deck's own desired retention and limits win over its preset's"""
+    col = Collection(str(ann.path))
+    own = col.decks.by_name("A::B")
+    assert own is not None
+    own["desiredRetention"], own["newLimit"] = 80, 5
+    col.decks.save(own)
+    sync(col=col, auth=ann.auth)
+    col.close()
+    found = today(client=client, app=ann)
+    sub = next(card.preset for card in found.cards if card.fields[0].value == "c")
+    presets = {preset.id: preset for preset in found.presets}
+    assert (presets[sub].retention, presets[sub].new) == (0.8, 5)
+    assert found.presets[0].retention == 0.9

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 from anki.collection import Collection
 from anki.decks import DeckId
 from anki.decks_pb2 import DeckTreeNode
-from anki.errors import BackendError, SyncError, SyncErrorKind
+from anki.errors import BackendError, NotFoundError, SyncError, SyncErrorKind
 
 # Anki ships py.typed, yet its scheduler package reads as untyped to basedpyright
 from anki.scheduler.v3 import Scheduler  # pyright: ignore[reportMissingTypeStubs]
@@ -64,20 +64,25 @@ class Field(BaseModel):
     value: str
 
 
-class Card(BaseModel):
+class Face(BaseModel):
+    """What a card shows"""
+
     id: int
     # Sound tags are left as Anki's `[anki:play:q:0]` placeholders, indexing `audio`
     question: str
     answer: str
     css: str
     body_class: str
-    buttons: list[Button]
-    counts: Counts
     audio: Audio
     fields: list[Field]
     # Field names the card's front shows, and the other ones its back shows
     front: list[str]
     back: list[str]
+
+
+class Card(Face):
+    buttons: list[Button]
+    counts: Counts
     # The card queued after this one, preloaded by the page and handed out after the
     # answer, whatever Anki's queue puts first by then
     next: Card | None = None
@@ -381,26 +386,16 @@ def show(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
     return shown
 
 
-def render(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
+def face(card: AnkiCard) -> Face:
     out = card.render_output(reload=True)
     template = card.template()
     front = references(str(template["qfmt"]))
-    labels = scheduler().describe_next_states(states)
-    return Card(
+    return Face(
         id=card.id,
         question=out.question_text,
         answer=out.answer_text,
         css=out.css,
         body_class=f"card card{card.ord + 1}",
-        buttons=[
-            Button(rating=rating, label=label)
-            for rating, label in enumerate(labels, start=1)
-        ],
-        counts=Counts(
-            new=queued.new_count,
-            learning=queued.learning_count,
-            review=queued.review_count,
-        ),
         audio=Audio(
             question=files(tags=list(out.question_av_tags)),
             answer=files(tags=list(out.answer_av_tags)),
@@ -408,6 +403,22 @@ def render(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Car
         fields=[Field(name=name, value=value) for name, value in card.note().items()],
         front=front,
         back=[name for name in references(str(template["afmt"])) if name not in front],
+    )
+
+
+def render(card: AnkiCard, states: SchedulingStates, queued: QueuedCards) -> Card:
+    labels = scheduler().describe_next_states(states)
+    buttons = [
+        Button(rating=rating, label=label)
+        for rating, label in enumerate(labels, start=1)
+    ]
+    counts = Counts(
+        new=queued.new_count,
+        learning=queued.learning_count,
+        review=queued.review_count,
+    )
+    return Card.model_validate(
+        face(card).model_dump() | {"buttons": buttons, "counts": counts}
     )
 
 
@@ -494,3 +505,215 @@ def undo() -> Card | None:
     return show(
         card=card, states=states, queued=scheduler().get_queued_cards(fetch_limit=2)
     )
+
+
+class Memory(BaseModel):
+    stability: float
+    difficulty: float
+
+
+class Schedule(BaseModel):
+    """A card's scheduling state, as the page's scheduler reads it: `left` holds the
+    remaining steps, `due` a day or, for intraday learning, a time; `last` the last
+    answer's time in seconds"""
+
+    id: int
+    nid: int
+    type: int
+    queue: int
+    due: int
+    ivl: int
+    reps: int
+    lapses: int
+    left: int
+    last: int | None
+    memory: Memory | None
+
+
+class Preset(BaseModel):
+    """Scheduling settings per deck, as a deck may override its preset's"""
+
+    # The deck's id
+    id: int
+    # Steps in minutes
+    learn: list[float]
+    relearn: list[float]
+    # Anki's "FSRS short-term scheduler with learning steps", a collection option
+    short: bool
+    retention: float
+    max: int
+    params: list[float]
+    leech: int
+    # Daily limits
+    new: int
+    review: int
+
+
+class Stored(Face):
+    schedule: Schedule
+    preset: int
+
+
+class Today(BaseModel):
+    """A deck's cards for today and the next two days, studied in the page without
+    the server: today's in Anki's own order, the rest as the page orders them"""
+
+    day: int
+    # The next day's start, epoch seconds
+    cutoff: int
+    # Seconds a learning card may be shown before it is due
+    ahead: int
+    order: list[int]
+    presets: list[Preset]
+    cards: list[Stored]
+
+
+# Days ahead the page studies without the server, today included
+DAYS = 3
+
+
+def scheduling(card: AnkiCard) -> Schedule:
+    memory = card.memory_state
+    return Schedule(
+        id=card.id,
+        nid=card.nid,
+        type=card.type,
+        queue=card.queue,
+        due=card.due,
+        ivl=card.ivl,
+        reps=card.reps,
+        lapses=card.lapses,
+        left=card.left,
+        last=card.last_review_time,
+        memory=None
+        if memory is None
+        else Memory(stability=memory.stability, difficulty=memory.difficulty),
+    )
+
+
+def preset(col: Collection, deck: int) -> Preset:
+    """A deck's scheduling settings: its preset's, with the deck's own desired
+    retention (stored in percent) and daily limits where it sets them"""
+    conf = col.decks.config_dict_for_deck_id(DeckId(deck))
+    own = col.decks.get(DeckId(deck))
+    assert own is not None, "cards name existing decks"
+    retention = cast(int | None, own.get("desiredRetention"))
+    new = cast(int | None, own.get("newLimit"))
+    review = cast(int | None, own.get("reviewLimit"))
+    return Preset.model_validate(
+        {
+            "id": deck,
+            "learn": conf["new"]["delays"],
+            "relearn": conf["lapse"]["delays"],
+            "short": cast(bool, col.fsrs_short_term_with_steps_enabled),
+            "retention": conf["desiredRetention"]
+            if retention is None
+            else retention / 100,
+            "max": conf["rev"]["maxIvl"],
+            "params": conf["fsrsParams6"] or conf["fsrsParams5"],
+            "leech": conf["lapse"]["leechFails"],
+            "new": conf["new"]["perDay"] if new is None else new,
+            "review": conf["rev"]["perDay"] if review is None else review,
+        }
+    )
+
+
+def today(deck: int) -> Today:
+    _ = sync()
+    state = opened()
+    col = state.col
+    assert col.db is not None, "an open session's collection is open"
+    _ = col.decks.set_current(DeckId(deck))
+    state.current = None
+    sched = scheduler()
+    order = [top.card.id for top in sched.get_queued_cards(fetch_limit=9999).cards]
+    limits = preset(col=col, deck=deck)
+    # Learning cards due later today, reviews of the next days, and new cards for them
+    later = cast(
+        list[int],
+        col.db.list(
+            f"select id from cards where {home(deck)} and (queue = 1 or"
+            + " (queue in (2, 3) and due between ? and ?))",
+            sched.today + 1,
+            sched.today + DAYS - 1,
+        ),
+    )
+    new = cast(
+        list[int],
+        col.db.list(
+            f"select id from cards where {home(deck)} and queue = 0"
+            + f" and id not in {ids2str(order)} order by due, ord limit ?",
+            limits.new * (DAYS - 1),
+        ),
+    )
+    cards = [
+        col.get_card(cast("CardId", id)) for id in dict.fromkeys(order + later + new)
+    ]
+    # The studied deck's first, its limits apply
+    presets = {deck: limits} | {
+        found: preset(col=col, deck=found)
+        for found in {card.current_deck_id() for card in cards} - {deck}
+    }
+    return Today(
+        day=sched.today,
+        cutoff=sched.day_cutoff,
+        ahead=cast(int, col.get_config("collapseTime")),
+        order=order,
+        presets=list(presets.values()),
+        cards=[
+            Stored.model_validate(
+                face(card).model_dump()
+                | {
+                    "schedule": scheduling(card),
+                    "preset": card.current_deck_id(),
+                }
+            )
+            for card in cards
+        ],
+    )
+
+
+class Answer(BaseModel):
+    card: int
+    rating: int
+    # The card's reps when it was answered, so an answer to a card reviewed elsewhere
+    # since is left out
+    reps: int
+    # Milliseconds since the epoch, and spent on the card
+    at: int
+    taken: int
+
+
+class Replayed(BaseModel):
+    done: int
+    # Cards reviewed elsewhere or deleted since
+    stale: int
+
+
+def replay(answers: list[Answer]) -> Replayed:
+    """Answers given in the page while offline or ahead, in order, through Anki's own
+    scheduler, which stays the authority on the states"""
+    _ = sync()
+    state = opened()
+    col = state.col
+    sched = scheduler()
+    done = 0
+    for given in answers:
+        try:
+            card = col.get_card(cast("CardId", given.card))
+        except NotFoundError:
+            continue
+        if card.reps != given.reps:
+            continue
+        states = col._backend.get_scheduling_states(card.id)  # pyright: ignore[reportPrivateUsage]: pylib has no public call for one card's states
+        card.start_timer()
+        found = sched.build_answer(
+            card=card, states=states, rating=RATINGS[given.rating - 1]
+        )
+        found.answered_at_millis = given.at
+        found.milliseconds_taken = given.taken
+        _ = sched.answer_card(found)
+        done += 1
+    state.current = None
+    _ = sync()
+    return Replayed(done=done, stale=len(answers) - done)
