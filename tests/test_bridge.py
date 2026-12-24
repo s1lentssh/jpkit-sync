@@ -469,6 +469,8 @@ def test_today_changes_only(client: TestClient, ann: App) -> None:
     assert [card.fields[0].value for card in found.cards] == ["a"]
     assert found.cards[0].schedule.queue == 1
     assert set(found.ids) == set(first.ids)
+    changed = found.ids.index(found.cards[0].id)
+    assert found.mods[changed] == found.cards[0].mod
 
 
 def test_cards(client: TestClient, ann: App) -> None:

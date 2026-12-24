@@ -396,6 +396,8 @@ class Preset(BaseModel):
 class Stored(Face):
     schedule: Schedule
     preset: int
+    # The card's modification time, which the page compares against `Today.mods`
+    mod: int
 
 
 class Branch(BaseModel):
@@ -422,6 +424,9 @@ class Today(BaseModel):
     presets: list[Preset]
     # The window's cards in their order, and the changed ones rendered
     ids: list[int]
+    # Each id's card modification time: the page fetches a kept card whose own
+    # differs, so a change it missed is caught whatever its usn
+    mods: list[int]
     cards: list[Stored]
     # Every deck of the tree, so a subdeck is studied from these cards
     branches: list[Branch]
@@ -509,7 +514,11 @@ def stamp_of(deck: int) -> tuple[str, int]:
 def stored(card: AnkiCard) -> Stored:
     return Stored.model_validate(
         face(card).model_dump()
-        | {"schedule": scheduling(card), "preset": card.current_deck_id()}
+        | {
+            "schedule": scheduling(card),
+            "preset": card.current_deck_id(),
+            "mod": card.mod,
+        }
     )
 
 
@@ -551,6 +560,12 @@ def today(deck: int, stamp: str | None, usn: int) -> Today | None:
         if stamp is None
         else cast(list[int], col.db.list(CHANGED.format(ids2str(ids)), usn, usn, usn))
     )
+    mods = dict(
+        cast(
+            list[tuple[int, int]],
+            col.db.all(f"select id, mod from cards where id in {ids2str(ids)}"),
+        )
+    )
     decks = cast(
         list[int],
         col.db.list(
@@ -575,6 +590,7 @@ def today(deck: int, stamp: str | None, usn: int) -> Today | None:
             for other in col.decks.deck_and_child_ids(DeckId(deck))
         ],
         ids=ids,
+        mods=[mods[id] for id in ids],
         cards=[stored(col.get_card(cast("CardId", id))) for id in changed],
     )
 
