@@ -232,7 +232,8 @@ def test_put_returns_once_serving(launch: Launch) -> None:
 
 def test_port_taken(launch: Launch) -> None:
     with socket.socket() as taken:
-        taken.bind(("127.0.0.1", 0))
+        # The launcher's own address: macOS lets a wildcard bind beside 127.0.0.1
+        taken.bind(("0.0.0.0", 0))
         taken.listen()
         number = cast(tuple[str, int], taken.getsockname())[1]
         launcher = launch(users=[ann], env={"PORT": str(number)})

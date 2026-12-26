@@ -9,7 +9,7 @@ src/jpkit_sync/
   users.py      User / Users pydantic types (the validation), load and save of the cached list (`name:hash` lines, atomic write)
   launcher.py   the `sync` service: FastAPI + its own uvicorn loop owning the sync server child (SIGINT to stop; exits non-zero when the child dies by itself)
   worker.py     runs inside a user's worker process and holds their open collection: begin/end, decks, stats, progress, fields, known, extend, today, cards, replay (Anki errors turned into picklable ones by `run`)
-  bridge.py     the `bridge` service: one ProcessPoolExecutor(max_workers=1) per user started with their TZ, idle close after `IDLE` s, endpoints, media files
+  bridge.py     the `bridge` service: one ProcessPoolExecutor(max_workers=1) per user started with their TZ, idle close after `IDLE` s (360: longer than the apps' 5 minute sync, so the worker stays warm, ~100 MB each), endpoints, media files
 tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync` (a client sync like the apps), `add`, fixture `server` (real sync server)
 ```
 
@@ -34,10 +34,14 @@ tests/          conftest.py helpers: `hashed` (jpkit's hash rule), `key`, `sync`
 - `stats` follows Anki's today stats: from `col.sched.day_cutoff - 86400` (revlog ids in ms), manual (4) and rescheduled (5) rows left out of `cards`, `seconds` and `again`, mature means `lastIvl >= 21`
 - `progress` follows Anki's Card Counts graph: per deck of the due tree, its cards and its subdecks' (cards in filtered decks by `odid`, their home deck), suspended first, buried by their type, young below a 21 day interval, mature from 21
 - `fields` lists the field names of the note types a deck tree's cards use; `known` gives a field's raw value on each of its review cards (`type = 2`, suspended left out, home deck by `odid`) with `mature` from a 21 day interval, notes whose type lacks the field skipped. jpkit uses them to mark the kanji a user knows
+- Anki's sync sends nothing when the collection's `mod` equals the last sync's (`ls`), both in milliseconds; a change made in the same millisecond as the sync before it kept `mod` there, so replayed answers (and `extend`) stayed unsent until some other change (half of `test_replay` runs failed on it). `changed()` moves `mod` past `ls` after both
+- A full sync is always a download (`sync`), so changes still unsent in the bridge's copy are lost then; with `changed()` that window is one request
+- `today` prints each refresh to stderr (deck, the page's usn, the returned top usn, window size, changed ids on incremental refreshes), for the stale cards jpkit once kept
 - Wrong sync key: `SyncError` with `kind == AUTH` (bridge answers 401); server down: `NetworkError` (500)
 
 ## Open items
 
+- `test_port_taken` binds the wildcard address like the launcher: on macOS a wildcard bind succeeds beside 127.0.0.1, so the test failed there (Linux CI passed)
 - `tests/test_launcher.py::test_real_server` failed once with "Nothing listens on port" and passed on reruns: a timing flake to watch
 - `test_stats` expects 0 seconds of study time, so a very slow machine could fail it
 

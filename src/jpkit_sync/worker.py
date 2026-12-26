@@ -5,6 +5,7 @@ theirs. Only plain exceptions leave it: Anki's own do not survive pickling"""
 
 import os
 import re
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -160,6 +161,15 @@ def sync() -> bool:
     state.col.full_upload_or_download(auth=state.auth, server_usn=None, upload=False)
     state.col.reopen(after_full_sync=True)
     return True
+
+
+def changed() -> None:
+    """Moves the collection's modification time past the last sync's: a change in
+    that sync's own millisecond leaves them equal, and Anki's next sync would see
+    nothing to send"""
+    col = opened().col
+    assert col.db is not None, "an open session's collection is open"
+    _ = col.db.execute("update col set mod = max(mod, ls + 1)")
 
 
 def begin(path: str, key: str, endpoint: str) -> int | None:
@@ -349,6 +359,7 @@ def extend(deck: int, new: int) -> None:
     """Raises a deck's new card limit for today, Anki's custom study"""
     request = CustomStudyRequest(deck_id=deck, new_limit_delta=new)
     _ = scheduler().custom_study(request)
+    changed()
 
 
 class Memory(BaseModel):
@@ -560,6 +571,14 @@ def today(deck: int, stamp: str | None, usn: int) -> Today | None:
         if stamp is None
         else cast(list[int], col.db.list(CHANGED.format(ids2str(ids)), usn, usn, usn))
     )
+    # The page once kept cards stale for good (cause not found): this shows what each
+    # refresh was asked and gave
+    print(
+        f"today deck={deck} usn={usn} top={top} ids={len(ids)}",
+        f"changed={len(changed) if stamp is None else changed}",
+        file=sys.stderr,
+        flush=True,
+    )
     mods = dict(
         cast(
             list[tuple[int, int]],
@@ -646,5 +665,6 @@ def replay(answers: list[Answer]) -> Replayed:
         found.milliseconds_taken = given.taken
         _ = sched.answer_card(found)
         done += 1
+    changed()
     _ = sync()
     return Replayed(done=done, stale=len(answers) - done)

@@ -29,8 +29,10 @@ from jpkit_sync.worker import (
     Today,
 )
 
-# Seconds without a request before a user's worker syncs, closes and exits
-IDLE = 60
+# Seconds without a request before a user's worker syncs, closes and exits; past the
+# apps' 5 minute sync, so a phone in use keeps one warm worker instead of starting
+# a process and opening the collection each time (~0.6 s on a tiny one)
+IDLE = 360
 
 
 @dataclass

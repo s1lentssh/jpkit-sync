@@ -18,7 +18,7 @@ One image, two services:
   - `POST /users/{name}/decks/{deck}/today {stamp, usn}`: the deck's cards for today and the next two days, for studying without the server, or null when nothing changed since the copy with that stamp: `{stamp, usn, day, cutoff, ahead, order, presets, ids, cards, branches}`, `ids` all cards of the window in order, `cards` only those changed after `usn` (all with a null stamp), each rendered with its scheduling state (`schedule`) and deck (`preset`); `order` today's card ids in Anki's queue order; `presets`, one per deck by deck id, hold steps, desired retention, maximum interval, FSRS parameters, leech threshold and daily limits (the deck's own retention and limits over its preset's), the studied deck's first; `branches` every deck of the tree with its subdecks
   - `POST /users/{name}/cards [ids]`: those cards rendered as in `today`, deleted ones left out
   - `POST /users/{name}/answers [{card, rating, reps, at, taken}]`: answers given elsewhere, replayed in order through Anki's scheduler at their times (`at`, `taken` in milliseconds), then synced; a card whose reps moved on (reviewed elsewhere) or that is gone is skipped: `{done, stale}`
-  - A user's collection syncs and closes after a minute idle
+  - A user's collection syncs and closes after 6 minutes idle
   - `GET /users/{name}/media/{file}`: a file from the user's media folder
   - `GET /health`
 

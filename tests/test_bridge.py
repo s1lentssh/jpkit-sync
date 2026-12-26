@@ -473,6 +473,23 @@ def test_today_changes_only(client: TestClient, ann: App) -> None:
     assert found.mods[changed] == found.cards[0].mod
 
 
+def test_today_after_replay(client: TestClient, ann: App) -> None:
+    """The page's own answers come back changed to the copy it had before them, and
+    again to the copy between two sends"""
+    first = full(client=client, app=ann)
+    one, two = first.order[:2]
+    given = {"rating": 3, "reps": 0, "at": 1, "taken": 1}
+    _ = replay(client=client, app=ann, answers=[{"card": one, **given}])
+    second = today(client=client, app=ann, stamp=first.stamp, usn=first.usn)
+    assert second is not None
+    assert [card.id for card in second.cards] == [one]
+    assert second.cards[0].schedule.reps == 1
+    _ = replay(client=client, app=ann, answers=[{"card": two, **given}])
+    third = today(client=client, app=ann, stamp=second.stamp, usn=second.usn)
+    assert third is not None
+    assert [card.id for card in third.cards] == [two]
+
+
 def test_cards(client: TestClient, ann: App) -> None:
     first = full(client=client, app=ann)
     response = client.post(
